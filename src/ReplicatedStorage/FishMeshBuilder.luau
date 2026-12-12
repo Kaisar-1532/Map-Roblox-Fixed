@@ -1,16 +1,6 @@
--- FishMeshBuilder: membuat ulang model ikan Monsters PERSIS dari geometri file .glb asli, tanpa upload aset.
---
--- Latar belakang: mesh hasil impor GLB di ReplicatedStorage/FishAssets memakai "rbxtemp://..." yang hanya hidup
--- di editor; saat game berjalan mesh itu kosong sehingga MonsterModels jatuh ke ikan "bola lonjong". Di sini
--- geometri asli (ditanam di ReplicatedStorage/FishMeshData/Fish_<Nama>, dihasilkan tools/glb_to_luau.py) dirakit
--- menjadi MeshPart lewat EditableMesh saat game berjalan.
---
--- Hasil per spesies: Model dengan satu MeshPart per bahan (warna/neon/transparansi mengikuti GLB), badan memakai
--- warna vertex hasil "pembakaran" tekstur GLB. Model dibuat sekali lalu di-cache (MonsterModels meng-Clone-nya).
---
--- Urutan: EditableMesh (identik dengan GLB) -> kalau tidak tersedia/gagal: rakitan Part yang di-fit dari geometri GLB.
---
--- Pengaturan ada di Builder.Config di bawah.
+-- FishMeshBuilder: membuat ulang model ikan Monsters PERSIS dari geometri file .glb asli.
+-- Menggunakan EditableMesh + CreateDataModelContentAsync (hemat memori HP) dengan penggabungan bahan
+-- agar tiap spesies hanya memakai 2-3 MeshPart ber-vertex-color (100% identik dengan .glb).
 
 local AssetService = game:GetService("AssetService")
 local RS = game:GetService("ReplicatedStorage")
@@ -19,16 +9,9 @@ local RunService = game:GetService("RunService")
 local Builder = {}
 
 Builder.Config = {
-	-- false = jangan pernah pakai EditableMesh (selalu rakitan Part).
 	UseEditableMesh = true,
-	-- Ikan yang dipegang dibuat di SERVER lalu direplikasi. MeshPart dari EditableMesh buatan server TIDAK sampai ke
-	-- klien (tampil sebagai kotak kotak-kotak magenta/cyan), jadi server memakai rakitan Part (pasti ter-replikasi) dan
-	-- LocalScript_fishMeshUpgrade di tiap klien menempelkan mesh asli GLB di atasnya. Jangan diubah ke true.
 	ServerUseEditableMesh = false,
-	-- Urutan sisi depan segitiga mengikuti glTF (berlawanan jarum jam). Kalau di game ikan terlihat "berlubang"/terbalik
-	-- (kita melihat bagian dalam badan), ubah ke true.
 	FlipWinding = false,
-	-- Cetak satu baris info per spesies (mode yang dipakai) ke Output.
 	Log = true,
 }
 
@@ -39,7 +22,6 @@ for i = 1, 64 do
 	B64[string.byte(ALPHABET, i)] = i - 1
 end
 
--- Data sudah di-pad ke kelipatan 3 byte oleh generator, jadi tidak ada karakter "=".
 local function decode(s)
 	local len = #s
 	local out = buffer.create(len // 4 * 3)
@@ -76,7 +58,6 @@ local function decodeMesh(m)
 			py[k] = by + buffer.readu16(pbuf, o + 2) / 65535 * sy
 			pz[k] = bz + buffer.readu16(pbuf, o + 4) / 65535 * sz
 		end
-		-- normal oktahedral (2 byte)
 		local o2 = (k - 1) * 2
 		local ox = buffer.readi8(nbuf, o2) / 127
 		local oy = buffer.readi8(nbuf, o2 + 1) / 127
@@ -119,7 +100,6 @@ local function decodeMesh(m)
 	return { n = n, t = t, px = px, py = py, pz = pz, nx = nx, ny = ny, nz = nz, idx = idx, cr = cr, cg = cg, cb = cb, thin = m.th == true }
 end
 
--- Terapkan transformasi satu bagian (baris data.inst) pada mesh: posisi, normal (matriks kofaktor), cermin.
 local function transform(m, row)
 	local r00, r01, r02, r10, r11, r12, r20, r21, r22 = row[3], row[4], row[5], row[6], row[7], row[8], row[9], row[10], row[11]
 	local tx, ty, tz = row[12], row[13], row[14]
@@ -170,8 +150,7 @@ local function terapkanBahan(part, mat)
 end
 
 -- ============================================================ jalur 1: EditableMesh (identik dengan GLB)
-local function buildEditablePart(data, getMesh, mat, matIndex, rows, chunkNo, yieldIfSlow)
-	-- 1) transformasi semua bagian ke ruang model, cari pusat kotak pembatas
+local function buildEditablePart(data, getMesh, bucketMat, bucketName, rows, chunkNo, yieldIfSlow)
 	local items = {}
 	local minX, minY, minZ = math.huge, math.huge, math.huge
 	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
@@ -179,6 +158,7 @@ local function buildEditablePart(data, getMesh, mat, matIndex, rows, chunkNo, yi
 		local m = getMesh(row[1])
 		local g = transform(m, row)
 		g.m = m
+		g.matIndex = row[2]
 		for k = 1, m.n do
 			local x, y, z = g.X[k], g.Y[k], g.Z[k]
 			if x < minX then minX = x end
@@ -192,41 +172,41 @@ local function buildEditablePart(data, getMesh, mat, matIndex, rows, chunkNo, yi
 	end
 	local cx, cy, cz = (minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2
 
-	-- 2) bangun EditableMesh dengan titik berpusat di kotak pembatas (jadi MeshPart cukup diletakkan di cx,cy,cz)
 	local em = AssetService:CreateEditableMesh()
 	local okBuild, errBuild = pcall(function()
-		local useColor = mat.vc == true
-		local white = nil
+		local solidColorCache = {}
 		local tris = 0
 		for _, g in items do
 			local m = g.m
+			local mat = data.mats[g.matIndex]
+			local mc = mat.c
+			local mr, mg, mb = mc[1] / 255, mc[2] / 255, mc[3] / 255
 			local n = m.n
-			local vid, nid, vidBack, nidBack, cid = table.create(n), table.create(n), nil, nil, nil
+			local vid, nid, vidBack, nidBack, cid = table.create(n), table.create(n), nil, nil, table.create(n)
 			local thin = m.thin
 			for k = 1, n do
 				vid[k] = em:AddVertex(Vector3.new(g.X[k] - cx, g.Y[k] - cy, g.Z[k] - cz))
 				nid[k] = em:AddNormal(Vector3.new(g.NX[k], g.NY[k], g.NZ[k]))
 			end
 			if thin then
-				-- lembaran tipis (sirip/selaput): sisi belakang dibuat terpisah (vertex baru, normal dibalik)
-				-- supaya tetap terlihat dari kedua sisi.
 				vidBack, nidBack = table.create(n), table.create(n)
 				for k = 1, n do
 					vidBack[k] = em:AddVertex(Vector3.new(g.X[k] - cx, g.Y[k] - cy, g.Z[k] - cz))
 					nidBack[k] = em:AddNormal(Vector3.new(-g.NX[k], -g.NY[k], -g.NZ[k]))
 				end
 			end
-			if useColor then
-				cid = table.create(n)
-				if m.cr then
-					for k = 1, n do
-						cid[k] = em:AddColor(Color3.new(m.cr[k], m.cg[k], m.cb[k]), 1)
-					end
-				else
-					white = white or em:AddColor(Color3.new(1, 1, 1), 1)
-					for k = 1, n do
-						cid[k] = white
-					end
+			if mat.vc == true and m.cr then
+				for k = 1, n do
+					cid[k] = em:AddColor(Color3.new(mr * m.cr[k], mg * m.cg[k], mb * m.cb[k]), 1)
+				end
+			else
+				local cachedCid = solidColorCache[g.matIndex]
+				if not cachedCid then
+					cachedCid = em:AddColor(Color3.new(mr, mg, mb), 1)
+					solidColorCache[g.matIndex] = cachedCid
+				end
+				for k = 1, n do
+					cid[k] = cachedCid
 				end
 			end
 
@@ -235,26 +215,21 @@ local function buildEditablePart(data, getMesh, mat, matIndex, rows, chunkNo, yi
 			for t = 0, m.t - 1 do
 				local a, b, c = idx[t * 3 + 1], idx[t * 3 + 2], idx[t * 3 + 3]
 				if g.mirrored ~= Builder.Config.FlipWinding then
-					b, c = c, b -- cermin (atau FlipWinding) membalik urutan sisi depan
+					b, c = c, b
 				end
 				if a ~= b and b ~= c and a ~= c then
-					-- lewati segitiga tanpa luas (kutub badan)
 					local ux, uy, uz = X[b] - X[a], Y[b] - Y[a], Z[b] - Z[a]
 					local vx, vy, vz = X[c] - X[a], Y[c] - Y[a], Z[c] - Z[a]
 					local qx, qy, qz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
 					if qx * qx + qy * qy + qz * qz > 1e-14 then
 						local f = em:AddTriangle(vid[a], vid[b], vid[c])
 						em:SetFaceNormals(f, { nid[a], nid[b], nid[c] })
-						if cid then
-							em:SetFaceColors(f, { cid[a], cid[b], cid[c] })
-						end
+						em:SetFaceColors(f, { cid[a], cid[b], cid[c] })
 						tris += 1
 						if thin then
 							local f2 = em:AddTriangle(vidBack[a], vidBack[c], vidBack[b])
 							em:SetFaceNormals(f2, { nidBack[a], nidBack[c], nidBack[b] })
-							if cid then
-								em:SetFaceColors(f2, { cid[a], cid[c], cid[b] })
-							end
+							em:SetFaceColors(f2, { cid[a], cid[c], cid[b] })
 							tris += 1
 						end
 					end
@@ -271,18 +246,29 @@ local function buildEditablePart(data, getMesh, mat, matIndex, rows, chunkNo, yi
 		error(errBuild, 0)
 	end
 
-	-- 3) EditableMesh DISIMPAN (jangan di-Destroy) dan tiap pemakaian membuat MeshPart baru darinya (makePart).
-	-- MeshPart hasil CreateMeshPartAsync tidak bisa di-Clone: salinannya kehilangan mesh dan tampil sebagai kotak.
+	-- Panggang menjadi Content DataModel agar memori EditableMesh di HP langsung bebas!
+	local bakedContent = nil
+	local okBake, resEnum, resContent = pcall(function()
+		return AssetService:CreateDataModelContentAsync(Content.fromObject(em))
+	end)
+	if okBake and resEnum == Enum.CreateContentResult.Success and resContent then
+		bakedContent = resContent
+		pcall(function() em:Destroy() end)
+		em = nil
+	end
+
 	return {
 		em = em,
-		name = if chunkNo > 1 then string.format("Mat%02d_%d", matIndex, chunkNo) else string.format("Mat%02d", matIndex),
-		mat = mat,
+		content = bakedContent,
+		name = if chunkNo > 1 then string.format("%s_%d", bucketName, chunkNo) else bucketName,
+		mat = bucketMat,
 		cf = CFrame.new(cx, cy, cz),
 	}
 end
 
 local function makePart(desc)
-	local part = AssetService:CreateMeshPartAsync(Content.fromObject(desc.em), {
+	local srcContent = desc.content or Content.fromObject(desc.em)
+	local part = AssetService:CreateMeshPartAsync(srcContent, {
 		CollisionFidelity = Enum.CollisionFidelity.Box,
 		RenderFidelity = Enum.RenderFidelity.Precise,
 	})
@@ -292,7 +278,7 @@ local function makePart(desc)
 	return part
 end
 
--- ============================================================ jalur 2: rakitan Part (fit dari geometri GLB)
+-- ============================================================ jalur 2: rakitan Part halus (cadangan bila API EditableMesh dimatikan)
 local function approxPart(parent, nama, size, cf, mat, bentuk)
 	local p = Instance.new("Part")
 	p.Name = nama
@@ -305,36 +291,68 @@ local function approxPart(parent, nama, size, cf, mat, bentuk)
 		sm.MeshType = Enum.MeshType.Sphere
 		sm.Parent = p
 	elseif bentuk == "rod" then
-		p.Shape = Enum.PartType.Cylinder -- silinder Roblox bersumbu X lokal
+		p.Shape = Enum.PartType.Cylinder
 	end
 	p.Parent = parent
 	return p
 end
 
 local function buildApprox(model, data)
-	-- badan: irisan elips sepanjang sumbu X, warna per irisan dari tekstur GLB
-	for k, s in data.body do
+	-- Interpolasi antar irisan badan agar siluet menyatu halus (tidak seperti bola putus-putus)
+	local body = data.body
+	local nBody = #body
+	local bIdx = 0
+	for k = 1, nBody do
+		local s = body[k]
+		bIdx += 1
 		local mat = { c = { s[7], s[8], s[9] }, neon = false, tr = 0 }
-		approxPart(model, "Badan" .. k, Vector3.new(s[4], s[5], s[6]), CFrame.new(s[1], s[2], s[3]), mat, "ball")
+		approxPart(model, "Badan" .. bIdx, Vector3.new(s[4] * 1.28, s[5], s[6]), CFrame.new(s[1], s[2], s[3]), mat, "ball")
+		if k < nBody then
+			local s2 = body[k + 1]
+			bIdx += 1
+			local midMat = {
+				c = { math.round((s[7] + s2[7]) / 2), math.round((s[8] + s2[8]) / 2), math.round((s[9] + s2[9]) / 2) },
+				neon = false,
+				tr = 0,
+			}
+			approxPart(
+				model,
+				"Badan" .. bIdx,
+				Vector3.new((s[4] + s2[4]) * 0.64, (s[5] + s2[5]) * 0.5, (s[6] + s2[6]) * 0.5),
+				CFrame.new((s[1] + s2[1]) / 2, (s[2] + s2[2]) / 2, (s[3] + s2[3]) / 2),
+				midMat,
+				"ball"
+			)
+		end
 	end
 	for k, r in data.approx do
 		local mat = data.mats[r[1]]
 		if r[18] then
-			-- bagian kecil yang bertekstur di GLB: pakai warna rata-rata teksturnya
 			mat = { c = { r[18], r[19], r[20] }, neon = false, tr = 0 }
 		end
 		local shape = r[2]
 		local cf = CFrame.new(r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14])
 		local size = Vector3.new(r[15], r[16], r[17])
-		approxPart(model, "Bagian" .. k, size, cf, mat, if shape == 3 then "ball" elseif shape == 2 then "rod" else "block")
+		-- Lembaran tipis (block sirip) dibuat elips tipis agar tidak berbentuk papan kotak kaku
+		local renderShape = if shape == 2 then "rod" else "ball"
+		approxPart(model, "Bagian" .. k, size, cf, mat, renderShape)
 	end
-	return #data.body + #data.approx
+	return bIdx + #data.approx
 end
 
 -- ============================================================ cache & antarmuka
-local templates = {} -- id -> { model = Model, mode = "editable" | "part" }
+local templates = {}
 local building = {}
-local editableFailures = 0
+local editableBlocked = false
+local securityWarned = false
+
+local function reportSecurityBlock(errMsg)
+	if securityWarned then return end
+	securityWarned = true
+	warn("[FishMeshBuilder] Server live menolak EditableMesh (" .. tostring(errMsg) .. "). "
+		.. "Agar tampilan 100% identik dengan .glb di HP & PC: aktifkan Home > Game Settings > Security > Allow Mesh / Image APIs "
+		.. "ATAU import file assets/FishGLB/*.glb ke ReplicatedStorage/FishAssets lewat Import 3D Studio.")
+end
 
 local function modeEditableBoleh()
 	local cfg = Builder.Config
@@ -344,7 +362,7 @@ local function modeEditableBoleh()
 	if RunService:IsServer() and not cfg.ServerUseEditableMesh then
 		return false
 	end
-	return editableFailures < 2
+	return not editableBlocked
 end
 
 local function muatData(id)
@@ -398,43 +416,48 @@ local function buatModel(id, data, editable)
 			end
 		end
 
-		-- kelompokkan bagian per bahan, lalu pecah kalau segitiga terlalu banyak untuk satu MeshPart
-		local grup = {}
+		-- Gabungkan bagian berdasarkan jenis bahan (Opaque SmoothPlastic, Neon, Transparan) -> hanya 2-3 MeshPart per ikan!
+		local buckets = {}
+		local bucketOrder = {}
 		for _, row in data.inst do
-			local g = grup[row[2]]
-			if not g then
-				g = {}
-				grup[row[2]] = g
+			local mat = data.mats[row[2]]
+			local neon = mat.neon == true
+			local trQ = math.round((mat.tr or 0) * 100)
+			local key = (if neon then "N" else "P") .. "_" .. tostring(trQ)
+			local b = buckets[key]
+			if not b then
+				b = {
+					name = if neon then "MatNeon" elseif trQ > 0 then ("MatGlass_" .. trQ) else "MatBody",
+					mat = { c = { 255, 255, 255 }, neon = neon, tr = trQ / 100 },
+					rows = {},
+				}
+				buckets[key] = b
+				table.insert(bucketOrder, b)
 			end
-			table.insert(g, row)
+			table.insert(b.rows, row)
 		end
-		local maxTris = data.maxTris or 9000
-		for mi = 1, #data.mats do
-			local rows = grup[mi]
-			if rows then
-				local mat = data.mats[mi]
-				local chunk, chunkTris, chunkNo = {}, 0, 0
-				local function flush()
-					if #chunk == 0 then
-						return
-					end
-					chunkNo += 1
-					local desc = buildEditablePart(data, getMesh, mat, mi, chunk, chunkNo, yieldIfSlow)
-					table.insert(descs, desc)
-					jumlah += 1
-					chunk, chunkTris = {}, 0
-				end
-				for _, row in rows do
-					local m = getMesh(row[1])
-					local tris = m.t * (if m.thin then 2 else 1)
-					if chunkTris + tris > maxTris and #chunk > 0 then
-						flush()
-					end
-					table.insert(chunk, row)
-					chunkTris += tris
-				end
-				flush()
+
+		local maxTris = math.max(data.maxTris or 9000, 15000)
+		for _, b in bucketOrder do
+			local chunk, chunkTris, chunkNo = {}, 0, 0
+			local function flush()
+				if #chunk == 0 then return end
+				chunkNo += 1
+				local desc = buildEditablePart(data, getMesh, b.mat, b.name, chunk, chunkNo, yieldIfSlow)
+				table.insert(descs, desc)
+				jumlah += 1
+				chunk, chunkTris = {}, 0
 			end
+			for _, row in b.rows do
+				local m = getMesh(row[1])
+				local tris = m.t * (if m.thin then 2 else 1)
+				if chunkTris + tris > maxTris and #chunk > 0 then
+					flush()
+				end
+				table.insert(chunk, row)
+				chunkTris += tris
+			end
+			flush()
 		end
 		if #descs == 0 then
 			error("tidak ada bagian EditableMesh yang terbentuk")
@@ -445,7 +468,6 @@ local function buatModel(id, data, editable)
 	return model, jumlah, descs
 end
 
--- Internal: template yang di-cache. Mode "editable": hanya Root + data EditableMesh (descs). Jangan dipakai langsung.
 function Builder.getTemplate(id)
 	local t = templates[id]
 	if t then
@@ -476,8 +498,13 @@ function Builder.getTemplate(id)
 			if ok then
 				model, mode, jumlah, descs = res, "editable", n, ds
 			else
-				editableFailures += 1
-				warn(string.format("[FishMeshBuilder] Fish_%s: EditableMesh gagal (%s); memakai rakitan Part.", id, tostring(res)))
+				local msg = string.lower(tostring(res))
+				if string.find(msg, "permission") or string.find(msg, "security") or string.find(msg, "not enabled") or string.find(msg, "memory") then
+					editableBlocked = true
+					reportSecurityBlock(res)
+				else
+					warn(string.format("[FishMeshBuilder] Fish_%s: EditableMesh gagal (%s); memakai rakitan cadangan.", id, tostring(res)))
+				end
 			end
 		end
 		if not model then
@@ -488,7 +515,7 @@ function Builder.getTemplate(id)
 		hasil = model
 		if Builder.Config.Log then
 			print(string.format("[FishMeshBuilder] Fish_%s siap: %s, %d bagian (%s).", id,
-				if mode == "editable" then "mesh asli GLB (EditableMesh)" else "rakitan Part", jumlah,
+				if mode == "editable" then "mesh asli GLB (EditableMesh)" else "rakitan cadangan", jumlah,
 				if RunService:IsServer() then "server" else "klien"))
 		end
 	end)
@@ -502,8 +529,6 @@ function Builder.getTemplate(id)
 	return hasil, templates[id].mode
 end
 
--- Model baru siap pakai (milik pemanggil) atau (nil, alasan). Kedua nilai balik: Model, mode ("editable" | "part").
--- Bisa yield (membuat MeshPart butuh waktu), jadi panggil dari thread biasa.
 function Builder.create(id)
 	local template, mode = Builder.getTemplate(id)
 	if not template then
@@ -511,7 +536,7 @@ function Builder.create(id)
 	end
 	local t = templates[id]
 	local copy = template:Clone()
-	if t.descs and #t.descs > 0 then
+	if t.descs and #t.descs > 0 and not editableBlocked then
 		local built = {}
 		local failedErr = nil
 		for _, desc in t.descs do
@@ -531,8 +556,13 @@ function Builder.create(id)
 		for _, part in built do
 			pcall(function() part:Destroy() end)
 		end
-		editableFailures += 1
-		warn(string.format("[FishMeshBuilder] Fish_%s: CreateMeshPartAsync gagal (%s); fallback ke rakitan Part.", id, tostring(failedErr)))
+		local msg = string.lower(tostring(failedErr))
+		if string.find(msg, "permission") or string.find(msg, "security") or string.find(msg, "not enabled") or string.find(msg, "allow") or string.find(msg, "capability") then
+			editableBlocked = true
+			reportSecurityBlock(failedErr)
+		else
+			warn(string.format("[FishMeshBuilder] Fish_%s: CreateMeshPartAsync gagal (%s); fallback ke rakitan cadangan.", id, tostring(failedErr)))
+		end
 		local data = muatData(id)
 		if data then
 			buildApprox(copy, data)

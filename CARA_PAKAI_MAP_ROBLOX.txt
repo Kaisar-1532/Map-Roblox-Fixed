@@ -1,27 +1,47 @@
-PERBAIKAN MAP-ROBLOX — MODEL MONSTER SIAP MASUK KE MAP
-=======================================================
+PERBAIKAN MAP-ROBLOX — MODEL MONSTER 100% GLB, ANIMASI PANCING, PEGANGAN & UKURAN AKURAT
+=======================================================================================
 
-APA YANG DIPERBAIKI DARI REPO github.com/Kaisar-1532/Map-Roblox:
-1. Bug fatal di FishMeshBuilder.luau (baris 422):
-   Sebelumnya hasil buildEditablePart(...) diset `.Parent = model` (padahal berupa tabel, bukan MeshPart!)
-   dan tidak pernah dimasukkan ke `descs`, sehingga Builder.create() mengembalikan model kosong (hanya kotak Root 0.2 stud!)
-   dan LocalScript_fishMeshUpgrade menghapus semua part sementara hingga ikan hilang!
-   -> Sekarang diperbaiki penuh dengan fallback otomatis ke part jika CreateMeshPartAsync ditolak engine.
-2. FishAssets/Fish_*.model.json sebelumnya berisi link mati `rbxtemp://rustudio/import/...`.
-   -> Semua 8 model dibangun ulang bersih (0 rbxtemp://), berpusat di (0,0,0), lengkap dengan Root & _FishMeshId,
-      dan otomatis di-upgrade ke mesh 3D GLB asli saat ditaruh di Workspace / Map!
-3. MonsterModels.luau ditambah:
-   - Pemanggilan bebas nama/alias ("Void Leviathan", "Deep Sea Anglerfish", "Fish_DeepSeaAnglerfish", dll.)
-   - MonsterModels.placeInMap(namaIkan, CFrameAtauVector3, parent?, scale?) untuk langsung taruh monster ke map!
-4. Script_lxFishing.server.luau ditambah atribut IsMonsterFish, PeganganDuaTangan, dan UkuranKategori="Besar".
+PENTING AGAR MODEL MONSTER 100% IDENTIK DENGAN .GLB DI HP / SERVER LIVE:
+Roblox memblokir EditableMesh (CreateMeshPartAsync) secara default di server game live.
+Jika tidak diaktifkan/diimport, game live/HP akan jatuh ke model cadangan Part!
+Pilih SALAH SATU dari 2 cara resmi Roblox berikut agar tampil 100% sama dengan aslinya:
 
-CARA PASANG KE PROJECT MAP-ROBLOX ANDA:
-- Opsi A (Pakai Rojo / Rustudio):
-  Ekstrak folder `src/` di dalam ZIP ini dan timpa ke folder `src/` di repo Map-Roblox Anda, lalu sync seperti biasa.
-- Opsi B (Langsung di Roblox Studio):
-  Insert file `RobloxStudio_DropIn/MapRoblox_Monsters_Bundle.rbxmx` ke Studio, lalu pindahkan isi folder:
-  - Put_In_ReplicatedStorage -> ReplicatedStorage
-  - Put_In_StarterPlayerScripts -> StarterPlayer.StarterPlayerScripts
-  - Put_In_ServerScriptService -> ServerScriptService
-  Setelah itu drag model dari ReplicatedStorage.FishAssets langsung ke Workspace, atau panggil via script:
-  `require(game.ReplicatedStorage.MonsterModels).placeInMap("Void Leviathan", CFrame.new(0, 15, 0))`
+  CARA 1 (Paling Cepat - jika akun Owner sudah verifikasi KTP/ID Roblox):
+    Di Roblox Studio buka: Home > Game Settings > Security
+    -> Aktifkan (ON): "Allow Mesh / Image APIs", lalu Save & Publish to Roblox!
+    (FishMeshBuilder sekarang memakai penggabungan bahan + CreateDataModelContentAsync
+     sehingga sangat ringan dan aman di memori HP!)
+
+  CARA 2 (100% Jalan di SEMUA HP/PC tanpa perlu verifikasi ID):
+    Import ke-8 file `assets/FishGLB/Fish_*.glb` lewat menu:
+    Roblox Studio > Avatar / View > Asset Manager > Import 3D
+    lalu masukkan model MeshPart hasilnya ke `ReplicatedStorage/FishAssets`
+    dengan nama `Fish_CrystalPrismTrout`, `Fish_VoidLeviathan`, dst.
+    Publish to Roblox -> semua HP/PC otomatis memakai MeshPart resmi rbxassetid://!
+
+APA YANG SUDAH DIPERBAIKI DI UPDATE TERBARU:
+1. Tampilan Pegangan Horizontal & Animasi Hidup:
+   - Script_lxFishing sekarang membuat `Motor6D` bernama `FishHold` pada `Handle` Tool ikan
+     (sebelumnya tidak ada sehingga ikan berdiri vertikal ke langit!).
+   - LocalScript_animasiIkan memegang ikan secara horizontal (1 tangan untuk ikan kecil <2.8 stud,
+     2 tangan di depan dada untuk sedang 2.8-6 stud, 2 tangan di atas kepala untuk besar >=6 stud)
+     dengan goyangan lembut agar ikan terlihat hidup.
+   - Konflik MonsterCarryPose dari server dihapus agar pose R6 & R15 mulus.
+2. Ukuran Ikan Akurat Sesuai Berat & Spesies (LXFishSize + Script_lxFishing):
+   - Dihapus paksaan ukuran 14-20 stud untuk semua monster (sebelumnya Trout 5.5 lb jadi raksasa 15+ stud).
+   - Ukuran sekarang mengikuti rentang cm/stud realistis sesuai berat tangkapan.
+3. Animasi Memancing & Tarikan Ikan (LocalScript_animasiPancing + LocalScript_monsterModel):
+   - Bayangan ikan berenang mengelilingi pelampung saat menunggu (`wait`) dan menyambar saat `bite`.
+   - Ikan yang sedang ditarik (`fight`) berenang menghadap pemain dengan cipratan air,
+     dan melompat melengkung horizontal saat tertangkap (`land`), tidak menukik vertikal kaku.
+   - Preview Buku Ikan (LocalScript_tokoIkan) diperbaiki agar tidak meng-clone MeshPart dinamis.
+4. EditableMesh Lebih Ringan untuk HP (FishMeshBuilder):
+   - Bahan digabung per jenis (hanya 2-3 MeshPart per ikan) + langsung dibersihkan dari RAM EditableMesh
+     memakai `CreateDataModelContentAsync`.
+
+CARA PASANG:
+- Opsi A (Rojo / Rustudio): Timpa folder `src/` di project Anda dari repo ini lalu sync.
+- Opsi B (Roblox Studio langsung): Insert `RobloxStudio_DropIn/MapRoblox_Monsters_Bundle.rbxmx`,
+  ganti/pindahkan isi `Put_In_ReplicatedStorage`, `Put_In_StarterPlayerScripts`,
+  `Put_In_StarterCharacterScripts`, dan `Put_In_ServerScriptService` ke folder masing-masing,
+  lalu aktifkan Allow Mesh / Image APIs (atau Import 3D `.glb` ke FishAssets) dan Publish.

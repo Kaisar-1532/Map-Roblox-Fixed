@@ -1,6 +1,5 @@
--- Animasi memegang ikan untuk R15 dan R6 + orientasi ikan di tangan.
--- Ikan kecil: satu tangan kanan. Sedang: dua tangan di depan. Besar: dua tangan di atas kepala.
--- Badan ikan selalu melintang (->) tegak lurus arah hadap pemain, punggung di atas (berdiri, bukan rebahan).
+-- Animasi memegang ikan untuk R15 dan R6 + orientasi horizontal akurat & goyangan hidup.
+-- Ikan kecil (<2.8 stud): satu tangan kanan. Sedang (2.8-6 stud): dua tangan di depan. Besar (>=6 stud): dua tangan di atas kepala.
 if _G.__LXAnimasiIkanLoaded then
 	return
 end
@@ -28,12 +27,12 @@ local states: { [Model]: State } = {}
 local function getFishMode(character: Model): string
 	for _, child in character:GetChildren() do
 		if child:IsA("Tool") and child:GetAttribute("IkanId") ~= nil then
-			if child:GetAttribute("PeganganDuaTangan") == true or child:GetAttribute("UkuranKategori") == "Besar" then
-				return "Besar"
-			end
 			local kat = child:GetAttribute("UkuranKategori")
-			if kat == "Sedang" then
-				return "Sedang"
+			if kat == "Besar" or kat == "Sedang" or kat == "Kecil" then
+				return kat
+			end
+			if child:GetAttribute("PeganganDuaTangan") == true then
+				return "Besar"
 			end
 			return "Kecil"
 		end
@@ -53,14 +52,19 @@ end
 local fishInfo: { [Tool]: any } = {}
 
 local function measureFish(tool: Tool)
-	local cached = fishInfo[tool]
-	if cached then return cached end
 	local model: Model? = nil
 	for _, c in tool:GetChildren() do
 		if c:IsA("Model") then model = c; break end
 	end
 	local handle = tool:FindFirstChild("Handle")
 	if not (model and handle) then return nil end
+
+	local upgradedNow = model:GetAttribute("_MeshUpgraded") == true or model:FindFirstChild("DetailGLB") ~= nil
+	local cached = fishInfo[tool]
+	if cached and cached.upgraded == upgradedNow and cached.motor and cached.motor.Parent then
+		return cached
+	end
+
 	local root = model.PrimaryPart
 	if not root or not root:IsA("BasePart") then
 		root = model:FindFirstChildWhichIsA("BasePart", true)
@@ -68,13 +72,13 @@ local function measureFish(tool: Tool)
 	local motor = handle:FindFirstChild("FishHold")
 	if not (root and motor and motor:IsA("Motor6D")) then return nil end
 
-	local pivot = model:GetPivot()
+	local pivot = root.CFrame
 	local inv = pivot:Inverse()
 	local lo = Vector3.new(math.huge, math.huge, math.huge)
 	local hi = -lo
 	local ada = false
 	for _, d in model:GetDescendants() do
-		if d:IsA("BasePart") then
+		if d:IsA("BasePart") and d ~= root then
 			ada = true
 			local h = d.Size / 2
 			for _, sx in { -1, 1 } do
@@ -88,21 +92,39 @@ local function measureFish(tool: Tool)
 			end
 		end
 	end
-	if not ada then return nil end
+	if not ada then
+		local h = root.Size / 2
+		lo, hi = -h, h
+	end
 	local ext = hi - lo
 	local center = (lo + hi) / 2
-	local axes = {
-		{ v = Vector3.new(1, 0, 0), n = ext.X },
-		{ v = Vector3.new(0, 1, 0), n = ext.Y },
-		{ v = Vector3.new(0, 0, 1), n = ext.Z },
-	}
-	table.sort(axes, function(a, b) return a.n > b.n end)
+
+	-- Tentukan sumbu panjang & atas yang pasti tegak (punggung selalu +Y, bukan miring menyamping):
+	-- Monster GLB selalu memanjang di +X (kepala) dan punggung +Y.
+	local isMonster = tool:GetAttribute("IsMonsterFish") == true or string.sub(model.Name, 1, 5) == "Fish_"
+	local lengthAxis, upAxis, panjang, tinggi
+	if isMonster then
+		lengthAxis = Vector3.new(1, 0, 0)
+		upAxis = Vector3.new(0, 1, 0)
+		panjang, tinggi = ext.X, ext.Y
+	else
+		upAxis = Vector3.new(0, 1, 0)
+		if ext.X >= ext.Z then
+			lengthAxis = Vector3.new(1, 0, 0)
+			panjang = ext.X
+		else
+			lengthAxis = Vector3.new(0, 0, -1)
+			panjang = ext.Z
+		end
+		tinggi = ext.Y
+	end
+
 	local info = {
 		model = model, root = root, handle = handle, motor = motor,
-		panjang = axes[1].n, tinggi = axes[2].n,
-		lengthAxis = axes[1].v, upAxis = axes[2].v,
+		upgraded = upgradedNow,
+		panjang = panjang, tinggi = tinggi,
+		lengthAxis = lengthAxis, upAxis = upAxis,
 		centerOffset = center,
-		pivotOffset = root.CFrame:ToObjectSpace(pivot),
 	}
 	fishInfo[tool] = info
 	tool.AncestryChanged:Connect(function(_, parent)
@@ -111,7 +133,7 @@ local function measureFish(tool: Tool)
 	return info
 end
 
-local function orientFish(character: Model, st: State)
+local function orientFish(character: Model, st: State, t: number)
 	local tool = equippedFish(character)
 	if not tool then return end
 	local info = measureFish(tool)
@@ -124,6 +146,8 @@ local function orientFish(character: Model, st: State)
 	if right.Magnitude < 1e-3 then right = Vector3.new(1, 0, 0) end
 	right = right.Unit
 	local up = Vector3.new(0, 1, 0)
+	local back = right:Cross(up)
+	local forward = -back
 
 	local function grip(handName: string, armName: string): Vector3?
 		local h = character:FindFirstChild(handName)
@@ -138,12 +162,20 @@ local function orientFish(character: Model, st: State)
 	local center: Vector3
 	if st.mode == "Kecil" then
 		if not rGrip then return end
-		center = rGrip + up * (info.tinggi / 2 + 0.05) + right * (info.panjang * 0.18)
+		center = rGrip + up * (info.tinggi * 0.42 + 0.08) + forward * 0.16 + right * (info.panjang * 0.12)
+	elseif st.mode == "Sedang" then
+		if rGrip and lGrip then
+			center = (rGrip + lGrip) / 2 + up * (info.tinggi * 0.45 + 0.1) + forward * 0.32
+		elseif rGrip then
+			center = rGrip + up * (info.tinggi * 0.45 + 0.1) + forward * 0.32
+		else
+			return
+		end
 	else
 		if rGrip and lGrip then
-			center = (rGrip + lGrip) / 2 + up * (info.tinggi / 2 + 0.06)
+			center = (rGrip + lGrip) / 2 + up * (info.tinggi * 0.48 + 0.12) + forward * 0.25
 		elseif rGrip then
-			center = rGrip + up * (info.tinggi / 2 + 0.06)
+			center = rGrip + up * (info.tinggi * 0.48 + 0.12) + forward * 0.25
 		else
 			return
 		end
@@ -151,16 +183,19 @@ local function orientFish(character: Model, st: State)
 
 	local L, U = info.lengthAxis, info.upAxis
 	local T = L:Cross(U)
-	local back = right:Cross(up)
 	local function img(v: Vector3): Vector3
 		return right * v:Dot(L) + up * v:Dot(U) + back * v:Dot(T)
 	end
 	local rot = CFrame.fromMatrix(Vector3.zero,
 		img(Vector3.new(1, 0, 0)), img(Vector3.new(0, 1, 0)), img(Vector3.new(0, 0, 1)))
-	local pivotPos = center - rot:VectorToWorldSpace(info.centerOffset)
-	local desiredPivot = CFrame.new(pivotPos) * rot
-	local desiredRoot = desiredPivot * info.pivotOffset:Inverse()
+	local rootPos = center - rot:VectorToWorldSpace(info.centerOffset)
+	local desiredRoot = CFrame.new(rootPos) * rot
 	info.motor.C0 = info.handle.CFrame:ToObjectSpace(desiredRoot)
+
+	-- Gerakan hidup lembut: ikan menggelepar/bergoyang ringan di tangan saat dipegang
+	local wiggleYaw = math.sin(t * 4.2) * math.rad(if st.mode == "Besar" then 3.5 else 6.0)
+	local wiggleRoll = math.sin(t * 2.9) * math.rad(2.2)
+	info.motor.Transform = CFrame.Angles(wiggleRoll, wiggleYaw, 0)
 end
 
 local function trackCharacter(character: Model)
@@ -246,28 +281,28 @@ RunService.PreSimulation:Connect(function(dt: number)
 		local k = st.weight * st.weight * (3 - 2 * st.weight)
 		local targets: { [string]: CFrame } = {}
 		if st.mode == "Besar" then
-			local sway = math.sin(t * 2.2) * math.rad(3.2)
-			local tilt = math.cos(t * 1.4) * math.rad(2.0)
+			local sway = math.sin(t * 2.2) * math.rad(3.0)
+			local tilt = math.cos(t * 1.4) * math.rad(1.8)
 			if st.isR6 then
-				targets["Right Shoulder"] = CFrame.Angles(math.rad(-18), tilt, math.rad(166) + sway)
-				targets["Left Shoulder"] = CFrame.Angles(math.rad(-18), -tilt, math.rad(-166) - sway)
+				targets["Right Shoulder"] = CFrame.Angles(math.rad(-18), tilt, math.rad(164) + sway)
+				targets["Left Shoulder"] = CFrame.Angles(math.rad(-18), -tilt, math.rad(-164) - sway)
 			else
 				targets["Waist"] = CFrame.Angles(math.rad(-6) + sway * 0.4, 0, tilt * 0.5)
-				targets["RightShoulder"] = CFrame.Angles(math.rad(166) + sway, 0, math.rad(-18) + tilt)
+				targets["RightShoulder"] = CFrame.Angles(math.rad(164) + sway, 0, math.rad(-18) + tilt)
 				targets["RightElbow"] = CFrame.Angles(math.rad(20), 0, math.rad(-8))
-				targets["LeftShoulder"] = CFrame.Angles(math.rad(166) + sway, 0, math.rad(18) + tilt)
+				targets["LeftShoulder"] = CFrame.Angles(math.rad(164) + sway, 0, math.rad(18) + tilt)
 				targets["LeftElbow"] = CFrame.Angles(math.rad(20), 0, math.rad(8))
 			end
 		elseif st.mode == "Sedang" then
 			local bob = math.sin(t * 2.8) * math.rad(2.5)
 			if st.isR6 then
-				targets["Right Shoulder"] = CFrame.Angles(math.rad(-8), 0, math.rad(68) + bob)
-				targets["Left Shoulder"] = CFrame.Angles(math.rad(-22), 0, math.rad(-54) - bob)
+				targets["Right Shoulder"] = CFrame.Angles(math.rad(-12), math.rad(10), math.rad(72) + bob)
+				targets["Left Shoulder"] = CFrame.Angles(math.rad(-12), math.rad(-10), math.rad(-72) - bob)
 			else
-				targets["RightShoulder"] = CFrame.Angles(math.rad(64) + bob, 0, math.rad(-10))
-				targets["RightElbow"] = CFrame.Angles(math.rad(26), 0, 0)
-				targets["LeftShoulder"] = CFrame.Angles(math.rad(52) + bob, 0, math.rad(26))
-				targets["LeftElbow"] = CFrame.Angles(math.rad(34), 0, 0)
+				targets["RightShoulder"] = CFrame.Angles(math.rad(68) + bob, 0, math.rad(-12))
+				targets["RightElbow"] = CFrame.Angles(math.rad(32), 0, math.rad(12))
+				targets["LeftShoulder"] = CFrame.Angles(math.rad(68) + bob, 0, math.rad(12))
+				targets["LeftElbow"] = CFrame.Angles(math.rad(32), 0, math.rad(-12))
 			end
 		else
 			local bob = math.sin(t * 3.2) * math.rad(3.0)
@@ -279,6 +314,6 @@ RunService.PreSimulation:Connect(function(dt: number)
 			end
 		end
 		applyPose(st, targets, k)
-		orientFish(character, st)
+		orientFish(character, st, t)
 	end
 end)

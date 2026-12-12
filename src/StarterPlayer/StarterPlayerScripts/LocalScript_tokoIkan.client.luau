@@ -233,16 +233,19 @@ local function cariModel(id)
 		sumber = models and models:FindFirstChild(id)
 	end
 	if not sumber and MonsterModels then
-		sumber = MonsterModels.spawn(id)
+		return MonsterModels.spawn(id), true
 	end
-	return sumber
+	return sumber, false
 end
 
 -- Pasang preview 3D ikan ke dalam "wadah". Mengembalikan false kalau modelnya tidak ada.
-local function pasangPreview(wadah, sumber, siluet)
+local function pasangPreview(wadah, sumber, siluet, isDynamic)
 	if not sumber then return false end
 	local model
-	if sumber:IsA("Model") then
+	if isDynamic and sumber:IsA("Model") then
+		-- Model dari FishMeshBuilder (EditableMesh) tidak boleh di-:Clone() karena MeshPart-nya bisa hilang.
+		model = sumber
+	elseif sumber:IsA("Model") then
 		model = sumber:Clone()
 	else
 		model = Instance.new("Model")
@@ -331,7 +334,8 @@ local function kartuIkan(e, sudah, urut)
 	foto.ClipsDescendants = true
 	foto.Parent = k
 	sudut(foto, 8)
-	if not pasangPreview(foto, cariModel(e.id), siluet) then
+	local sumberPreview, isDyn = cariModel(e.id)
+	if not pasangPreview(foto, sumberPreview, siluet, isDyn) then
 		teks(foto, siluet and "?" or "🐟", UDim2.new(1, 0, 0.6, 0), UDim2.new(0, 0, 0.2, 0), Color3.fromRGB(190, 185, 180))
 	end
 	local tag = Instance.new("TextLabel")

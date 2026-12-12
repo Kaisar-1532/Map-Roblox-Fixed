@@ -1,5 +1,5 @@
 -- Ikan Monsters dari server berupa rakitan Part (replikasi aman) atau model FishAssets di map.
--- Di sini tiap klien membuat mesh asli GLB (FishMeshBuilder, EditableMesh) lalu menempelkannya di ikan itu
+-- Di sini tiap klien membuat mesh asli GLB (FishMeshBuilder, EditableMesh) lalu menempelkannya di Root
 -- dan membuang rakitan Part sementara (hanya lokal).
 local CollectionService = game:GetService("CollectionService")
 local RS = game:GetService("ReplicatedStorage")
@@ -111,13 +111,13 @@ local function upgrade(model: Model)
 		end
 		detail:Destroy()
 
-		-- Buang rakitan Part sementara di sisi klien setelah MeshPart GLB siap.
 		for _, d in model:GetChildren() do
 			if d:IsA("BasePart") and d ~= root then
 				d:Destroy()
 			end
 		end
 		folder.Parent = model
+		model:SetAttribute("_MeshUpgraded", true)
 		sudah[model] = true
 	end)
 	sedang[model] = nil
@@ -145,7 +145,6 @@ for _, m in CollectionService:GetTagged(TAG) do
 end
 CollectionService:GetInstanceAddedSignal(TAG):Connect(pantau)
 
--- Otomatis deteksi model Fish_* yang ditaruh langsung di Workspace/Map (mis. drag dari FishAssets)
 for _, desc in workspace:GetDescendants() do
 	if desc:IsA("Model") and inferFishId(desc) then
 		pantau(desc)

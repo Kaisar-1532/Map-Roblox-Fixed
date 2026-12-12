@@ -180,14 +180,14 @@ local function buatTool(e)
 	tool:SetAttribute("Berat", e.w)
 	if e.r == "Monsters" then
 		tool:SetAttribute("IsMonsterFish", true)
-		tool:SetAttribute("PeganganDuaTangan", true)
-		tool:SetAttribute("UkuranKategori", "Besar")
 	end
 	local handle = Instance.new("Part")
 	handle.Name = "Handle"
 	handle.Size = Vector3.new(0.4, 0.4, 0.4)
 	handle.Transparency = 1
 	handle.CanCollide = false
+	handle.CanQuery = false
+	handle.CanTouch = false
 	handle.Massless = true
 	handle.Parent = tool
 	tool.Grip = CFrame.new(0, -0.15, 0)
@@ -212,32 +212,49 @@ local function buatTool(e)
 		local size = model:GetExtentsSize()
 		local panjang = math.max(size.X, size.Y, size.Z)
 		local target = FishSize.studs(e.f, e.w, lo, hi)
-		-- Spesies tambahan/mutasi yang tidak ada di tabel tetap memakai proporsi model aslinya.
-		if e.r == "Monsters" and panjang > 0 then
-			-- Ukuran khusus Monsters: 8–13 studs, selalu terasa lebih besar dari Secret.
-			local monsterScale = math.clamp(14 + ((e.w - lo) / math.max(hi - lo, 1)) * 6, 14, 20)
+		-- Skalakan ukuran akurat mengikuti spesies & berat ikan (LXFishSize), tanpa paksa 14-20 stud.
+		if target and panjang > 0 then
+			model:ScaleTo(model:GetScale() * math.clamp(target, 0.45, 22) / panjang)
+		elseif e.r == "Monsters" and panjang > 0 then
+			local monsterScale = math.clamp(2.2 + ((e.w - lo) / math.max(hi - lo, 1)) * 7, 2.2, 14)
 			model:ScaleTo(model:GetScale() * monsterScale / panjang)
-		elseif target and panjang > 0 then
-			model:ScaleTo(model:GetScale() * target / panjang)
 		end
 		local box, scaled = model:GetBoundingBox()
 		tinggiIkan = scaled.Y
 		local length = math.max(scaled.X, scaled.Y, scaled.Z)
-		-- Tangan menyangga perut dekat ekor; ikan melintang di depan, bukan keluar dari kepalan.
-		local support = handle.CFrame * CFrame.new(-length * 0.18, scaled.Y / 2 + 0.08, -0.45)
-			* CFrame.Angles(0, math.rad(90), 0)
-		model:PivotTo(support * box:ToObjectSpace(model:GetPivot()))
+		local kategori = if length >= 6.0 then "Besar" elseif length >= 2.8 then "Sedang" else "Kecil"
+		tool:SetAttribute("UkuranKategori", kategori)
+		tool:SetAttribute("PeganganDuaTangan", kategori ~= "Kecil")
 		local cm = FishSize.centimeters(e.f, e.w, lo, hi)
 		if cm then
 			tool:SetAttribute("PanjangCm", cm)
 			tool.ToolTip ..= string.format(" · %.0f cm", cm)
 		end
-		for _, d in model:GetDescendants() do
-			if d:IsA("BasePart") then
-				local w = Instance.new("WeldConstraint")
-				w.Part0, w.Part1 = handle, d
-				w.Parent = d
+
+		local fishRoot = model:FindFirstChild("Root")
+		if not (fishRoot and fishRoot:IsA("BasePart")) then
+			fishRoot = model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart", true)
+		end
+		if fishRoot and fishRoot:IsA("BasePart") then
+			model.PrimaryPart = fishRoot
+			-- Posisi awal horizontal di depan tangan; dihaluskan & dianimasikan oleh LocalScript_animasiIkan lewat Motor6D FishHold.
+			local rotDefault = if e.r == "Monsters" then CFrame.Angles(0, math.rad(90), 0) else CFrame.new()
+			local support = handle.CFrame * CFrame.new(0, scaled.Y * 0.45 + 0.12, -0.35) * rotDefault
+			model:PivotTo(support * box:ToObjectSpace(model:GetPivot()))
+			for _, d in model:GetDescendants() do
+				if d:IsA("BasePart") and d ~= fishRoot then
+					local w = Instance.new("WeldConstraint")
+					w.Part0, w.Part1 = fishRoot, d
+					w.Parent = d
+				end
 			end
+			local hold = Instance.new("Motor6D")
+			hold.Name = "FishHold"
+			hold.Part0 = handle
+			hold.Part1 = fishRoot
+			hold.C0 = handle.CFrame:ToObjectSpace(fishRoot.CFrame)
+			hold.C1 = CFrame.identity
+			hold.Parent = handle
 		end
 		model.Parent = tool
 	end
@@ -245,7 +262,7 @@ local function buatTool(e)
 	-- papan nama di atas ikan saat dipegang
 	local bb = Instance.new("BillboardGui")
 	bb.Size = UDim2.fromOffset(180, 44)
-	bb.StudsOffset = Vector3.new(0, tinggiIkan + 0.9, 0)
+	bb.StudsOffset = Vector3.new(0, math.clamp(tinggiIkan * 0.85 + 1.0, 1.8, 5.2), 0)
 	bb.MaxDistance = 40
 	bb.Adornee = handle
 	bb.Parent = handle

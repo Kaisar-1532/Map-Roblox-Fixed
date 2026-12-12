@@ -39338,22 +39338,12 @@ return {
         </Properties>
       </Item>
     </Item>
-    <Item class="ModuleScript" referent="RBXMR_2409">
+    <Item class="ModuleScript" referent="RBXMR_FIX_1">
       <Properties>
         <string name="Name">FishMeshBuilder</string>
-        <ProtectedString name="Source"><![CDATA[-- FishMeshBuilder: membuat ulang model ikan Monsters PERSIS dari geometri file .glb asli, tanpa upload aset.
---
--- Latar belakang: mesh hasil impor GLB di ReplicatedStorage/FishAssets memakai "rbxtemp://..." yang hanya hidup
--- di editor; saat game berjalan mesh itu kosong sehingga MonsterModels jatuh ke ikan "bola lonjong". Di sini
--- geometri asli (ditanam di ReplicatedStorage/FishMeshData/Fish_<Nama>, dihasilkan tools/glb_to_luau.py) dirakit
--- menjadi MeshPart lewat EditableMesh saat game berjalan.
---
--- Hasil per spesies: Model dengan satu MeshPart per bahan (warna/neon/transparansi mengikuti GLB), badan memakai
--- warna vertex hasil "pembakaran" tekstur GLB. Model dibuat sekali lalu di-cache (MonsterModels meng-Clone-nya).
---
--- Urutan: EditableMesh (identik dengan GLB) -> kalau tidak tersedia/gagal: rakitan Part yang di-fit dari geometri GLB.
---
--- Pengaturan ada di Builder.Config di bawah.
+        <ProtectedString name="Source"><![CDATA[-- FishMeshBuilder: membuat ulang model ikan Monsters PERSIS dari geometri file .glb asli.
+-- Menggunakan EditableMesh + CreateDataModelContentAsync (hemat memori HP) dengan penggabungan bahan
+-- agar tiap spesies hanya memakai 2-3 MeshPart ber-vertex-color (100% identik dengan .glb).
 
 local AssetService = game:GetService("AssetService")
 local RS = game:GetService("ReplicatedStorage")
@@ -39362,16 +39352,9 @@ local RunService = game:GetService("RunService")
 local Builder = {}
 
 Builder.Config = {
-	-- false = jangan pernah pakai EditableMesh (selalu rakitan Part).
 	UseEditableMesh = true,
-	-- Ikan yang dipegang dibuat di SERVER lalu direplikasi. MeshPart dari EditableMesh buatan server TIDAK sampai ke
-	-- klien (tampil sebagai kotak kotak-kotak magenta/cyan), jadi server memakai rakitan Part (pasti ter-replikasi) dan
-	-- LocalScript_fishMeshUpgrade di tiap klien menempelkan mesh asli GLB di atasnya. Jangan diubah ke true.
 	ServerUseEditableMesh = false,
-	-- Urutan sisi depan segitiga mengikuti glTF (berlawanan jarum jam). Kalau di game ikan terlihat "berlubang"/terbalik
-	-- (kita melihat bagian dalam badan), ubah ke true.
 	FlipWinding = false,
-	-- Cetak satu baris info per spesies (mode yang dipakai) ke Output.
 	Log = true,
 }
 
@@ -39382,7 +39365,6 @@ for i = 1, 64 do
 	B64[string.byte(ALPHABET, i)] = i - 1
 end
 
--- Data sudah di-pad ke kelipatan 3 byte oleh generator, jadi tidak ada karakter "=".
 local function decode(s)
 	local len = #s
 	local out = buffer.create(len // 4 * 3)
@@ -39419,7 +39401,6 @@ local function decodeMesh(m)
 			py[k] = by + buffer.readu16(pbuf, o + 2) / 65535 * sy
 			pz[k] = bz + buffer.readu16(pbuf, o + 4) / 65535 * sz
 		end
-		-- normal oktahedral (2 byte)
 		local o2 = (k - 1) * 2
 		local ox = buffer.readi8(nbuf, o2) / 127
 		local oy = buffer.readi8(nbuf, o2 + 1) / 127
@@ -39462,7 +39443,6 @@ local function decodeMesh(m)
 	return { n = n, t = t, px = px, py = py, pz = pz, nx = nx, ny = ny, nz = nz, idx = idx, cr = cr, cg = cg, cb = cb, thin = m.th == true }
 end
 
--- Terapkan transformasi satu bagian (baris data.inst) pada mesh: posisi, normal (matriks kofaktor), cermin.
 local function transform(m, row)
 	local r00, r01, r02, r10, r11, r12, r20, r21, r22 = row[3], row[4], row[5], row[6], row[7], row[8], row[9], row[10], row[11]
 	local tx, ty, tz = row[12], row[13], row[14]
@@ -39513,8 +39493,7 @@ local function terapkanBahan(part, mat)
 end
 
 -- ============================================================ jalur 1: EditableMesh (identik dengan GLB)
-local function buildEditablePart(data, getMesh, mat, matIndex, rows, chunkNo, yieldIfSlow)
-	-- 1) transformasi semua bagian ke ruang model, cari pusat kotak pembatas
+local function buildEditablePart(data, getMesh, bucketMat, bucketName, rows, chunkNo, yieldIfSlow)
 	local items = {}
 	local minX, minY, minZ = math.huge, math.huge, math.huge
 	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
@@ -39522,6 +39501,7 @@ local function buildEditablePart(data, getMesh, mat, matIndex, rows, chunkNo, yi
 		local m = getMesh(row[1])
 		local g = transform(m, row)
 		g.m = m
+		g.matIndex = row[2]
 		for k = 1, m.n do
 			local x, y, z = g.X[k], g.Y[k], g.Z[k]
 			if x < minX then minX = x end
@@ -39535,41 +39515,41 @@ local function buildEditablePart(data, getMesh, mat, matIndex, rows, chunkNo, yi
 	end
 	local cx, cy, cz = (minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2
 
-	-- 2) bangun EditableMesh dengan titik berpusat di kotak pembatas (jadi MeshPart cukup diletakkan di cx,cy,cz)
 	local em = AssetService:CreateEditableMesh()
 	local okBuild, errBuild = pcall(function()
-		local useColor = mat.vc == true
-		local white = nil
+		local solidColorCache = {}
 		local tris = 0
 		for _, g in items do
 			local m = g.m
+			local mat = data.mats[g.matIndex]
+			local mc = mat.c
+			local mr, mg, mb = mc[1] / 255, mc[2] / 255, mc[3] / 255
 			local n = m.n
-			local vid, nid, vidBack, nidBack, cid = table.create(n), table.create(n), nil, nil, nil
+			local vid, nid, vidBack, nidBack, cid = table.create(n), table.create(n), nil, nil, table.create(n)
 			local thin = m.thin
 			for k = 1, n do
 				vid[k] = em:AddVertex(Vector3.new(g.X[k] - cx, g.Y[k] - cy, g.Z[k] - cz))
 				nid[k] = em:AddNormal(Vector3.new(g.NX[k], g.NY[k], g.NZ[k]))
 			end
 			if thin then
-				-- lembaran tipis (sirip/selaput): sisi belakang dibuat terpisah (vertex baru, normal dibalik)
-				-- supaya tetap terlihat dari kedua sisi.
 				vidBack, nidBack = table.create(n), table.create(n)
 				for k = 1, n do
 					vidBack[k] = em:AddVertex(Vector3.new(g.X[k] - cx, g.Y[k] - cy, g.Z[k] - cz))
 					nidBack[k] = em:AddNormal(Vector3.new(-g.NX[k], -g.NY[k], -g.NZ[k]))
 				end
 			end
-			if useColor then
-				cid = table.create(n)
-				if m.cr then
-					for k = 1, n do
-						cid[k] = em:AddColor(Color3.new(m.cr[k], m.cg[k], m.cb[k]), 1)
-					end
-				else
-					white = white or em:AddColor(Color3.new(1, 1, 1), 1)
-					for k = 1, n do
-						cid[k] = white
-					end
+			if mat.vc == true and m.cr then
+				for k = 1, n do
+					cid[k] = em:AddColor(Color3.new(mr * m.cr[k], mg * m.cg[k], mb * m.cb[k]), 1)
+				end
+			else
+				local cachedCid = solidColorCache[g.matIndex]
+				if not cachedCid then
+					cachedCid = em:AddColor(Color3.new(mr, mg, mb), 1)
+					solidColorCache[g.matIndex] = cachedCid
+				end
+				for k = 1, n do
+					cid[k] = cachedCid
 				end
 			end
 
@@ -39578,26 +39558,21 @@ local function buildEditablePart(data, getMesh, mat, matIndex, rows, chunkNo, yi
 			for t = 0, m.t - 1 do
 				local a, b, c = idx[t * 3 + 1], idx[t * 3 + 2], idx[t * 3 + 3]
 				if g.mirrored ~= Builder.Config.FlipWinding then
-					b, c = c, b -- cermin (atau FlipWinding) membalik urutan sisi depan
+					b, c = c, b
 				end
 				if a ~= b and b ~= c and a ~= c then
-					-- lewati segitiga tanpa luas (kutub badan)
 					local ux, uy, uz = X[b] - X[a], Y[b] - Y[a], Z[b] - Z[a]
 					local vx, vy, vz = X[c] - X[a], Y[c] - Y[a], Z[c] - Z[a]
 					local qx, qy, qz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
 					if qx * qx + qy * qy + qz * qz > 1e-14 then
 						local f = em:AddTriangle(vid[a], vid[b], vid[c])
 						em:SetFaceNormals(f, { nid[a], nid[b], nid[c] })
-						if cid then
-							em:SetFaceColors(f, { cid[a], cid[b], cid[c] })
-						end
+						em:SetFaceColors(f, { cid[a], cid[b], cid[c] })
 						tris += 1
 						if thin then
 							local f2 = em:AddTriangle(vidBack[a], vidBack[c], vidBack[b])
 							em:SetFaceNormals(f2, { nidBack[a], nidBack[c], nidBack[b] })
-							if cid then
-								em:SetFaceColors(f2, { cid[a], cid[c], cid[b] })
-							end
+							em:SetFaceColors(f2, { cid[a], cid[c], cid[b] })
 							tris += 1
 						end
 					end
@@ -39614,18 +39589,29 @@ local function buildEditablePart(data, getMesh, mat, matIndex, rows, chunkNo, yi
 		error(errBuild, 0)
 	end
 
-	-- 3) EditableMesh DISIMPAN (jangan di-Destroy) dan tiap pemakaian membuat MeshPart baru darinya (makePart).
-	-- MeshPart hasil CreateMeshPartAsync tidak bisa di-Clone: salinannya kehilangan mesh dan tampil sebagai kotak.
+	-- Panggang menjadi Content DataModel agar memori EditableMesh di HP langsung bebas!
+	local bakedContent = nil
+	local okBake, resEnum, resContent = pcall(function()
+		return AssetService:CreateDataModelContentAsync(Content.fromObject(em))
+	end)
+	if okBake and resEnum == Enum.CreateContentResult.Success and resContent then
+		bakedContent = resContent
+		pcall(function() em:Destroy() end)
+		em = nil
+	end
+
 	return {
 		em = em,
-		name = if chunkNo > 1 then string.format("Mat%02d_%d", matIndex, chunkNo) else string.format("Mat%02d", matIndex),
-		mat = mat,
+		content = bakedContent,
+		name = if chunkNo > 1 then string.format("%s_%d", bucketName, chunkNo) else bucketName,
+		mat = bucketMat,
 		cf = CFrame.new(cx, cy, cz),
 	}
 end
 
 local function makePart(desc)
-	local part = AssetService:CreateMeshPartAsync(Content.fromObject(desc.em), {
+	local srcContent = desc.content or Content.fromObject(desc.em)
+	local part = AssetService:CreateMeshPartAsync(srcContent, {
 		CollisionFidelity = Enum.CollisionFidelity.Box,
 		RenderFidelity = Enum.RenderFidelity.Precise,
 	})
@@ -39635,7 +39621,7 @@ local function makePart(desc)
 	return part
 end
 
--- ============================================================ jalur 2: rakitan Part (fit dari geometri GLB)
+-- ============================================================ jalur 2: rakitan Part halus (cadangan bila API EditableMesh dimatikan)
 local function approxPart(parent, nama, size, cf, mat, bentuk)
 	local p = Instance.new("Part")
 	p.Name = nama
@@ -39648,36 +39634,68 @@ local function approxPart(parent, nama, size, cf, mat, bentuk)
 		sm.MeshType = Enum.MeshType.Sphere
 		sm.Parent = p
 	elseif bentuk == "rod" then
-		p.Shape = Enum.PartType.Cylinder -- silinder Roblox bersumbu X lokal
+		p.Shape = Enum.PartType.Cylinder
 	end
 	p.Parent = parent
 	return p
 end
 
 local function buildApprox(model, data)
-	-- badan: irisan elips sepanjang sumbu X, warna per irisan dari tekstur GLB
-	for k, s in data.body do
+	-- Interpolasi antar irisan badan agar siluet menyatu halus (tidak seperti bola putus-putus)
+	local body = data.body
+	local nBody = #body
+	local bIdx = 0
+	for k = 1, nBody do
+		local s = body[k]
+		bIdx += 1
 		local mat = { c = { s[7], s[8], s[9] }, neon = false, tr = 0 }
-		approxPart(model, "Badan" .. k, Vector3.new(s[4], s[5], s[6]), CFrame.new(s[1], s[2], s[3]), mat, "ball")
+		approxPart(model, "Badan" .. bIdx, Vector3.new(s[4] * 1.28, s[5], s[6]), CFrame.new(s[1], s[2], s[3]), mat, "ball")
+		if k < nBody then
+			local s2 = body[k + 1]
+			bIdx += 1
+			local midMat = {
+				c = { math.round((s[7] + s2[7]) / 2), math.round((s[8] + s2[8]) / 2), math.round((s[9] + s2[9]) / 2) },
+				neon = false,
+				tr = 0,
+			}
+			approxPart(
+				model,
+				"Badan" .. bIdx,
+				Vector3.new((s[4] + s2[4]) * 0.64, (s[5] + s2[5]) * 0.5, (s[6] + s2[6]) * 0.5),
+				CFrame.new((s[1] + s2[1]) / 2, (s[2] + s2[2]) / 2, (s[3] + s2[3]) / 2),
+				midMat,
+				"ball"
+			)
+		end
 	end
 	for k, r in data.approx do
 		local mat = data.mats[r[1]]
 		if r[18] then
-			-- bagian kecil yang bertekstur di GLB: pakai warna rata-rata teksturnya
 			mat = { c = { r[18], r[19], r[20] }, neon = false, tr = 0 }
 		end
 		local shape = r[2]
 		local cf = CFrame.new(r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14])
 		local size = Vector3.new(r[15], r[16], r[17])
-		approxPart(model, "Bagian" .. k, size, cf, mat, if shape == 3 then "ball" elseif shape == 2 then "rod" else "block")
+		-- Lembaran tipis (block sirip) dibuat elips tipis agar tidak berbentuk papan kotak kaku
+		local renderShape = if shape == 2 then "rod" else "ball"
+		approxPart(model, "Bagian" .. k, size, cf, mat, renderShape)
 	end
-	return #data.body + #data.approx
+	return bIdx + #data.approx
 end
 
 -- ============================================================ cache & antarmuka
-local templates = {} -- id -> { model = Model, mode = "editable" | "part" }
+local templates = {}
 local building = {}
-local editableFailures = 0
+local editableBlocked = false
+local securityWarned = false
+
+local function reportSecurityBlock(errMsg)
+	if securityWarned then return end
+	securityWarned = true
+	warn("[FishMeshBuilder] Server live menolak EditableMesh (" .. tostring(errMsg) .. "). "
+		.. "Agar tampilan 100% identik dengan .glb di HP & PC: aktifkan Home > Game Settings > Security > Allow Mesh / Image APIs "
+		.. "ATAU import file assets/FishGLB/*.glb ke ReplicatedStorage/FishAssets lewat Import 3D Studio.")
+end
 
 local function modeEditableBoleh()
 	local cfg = Builder.Config
@@ -39687,7 +39705,7 @@ local function modeEditableBoleh()
 	if RunService:IsServer() and not cfg.ServerUseEditableMesh then
 		return false
 	end
-	return editableFailures < 2
+	return not editableBlocked
 end
 
 local function muatData(id)
@@ -39741,43 +39759,48 @@ local function buatModel(id, data, editable)
 			end
 		end
 
-		-- kelompokkan bagian per bahan, lalu pecah kalau segitiga terlalu banyak untuk satu MeshPart
-		local grup = {}
+		-- Gabungkan bagian berdasarkan jenis bahan (Opaque SmoothPlastic, Neon, Transparan) -> hanya 2-3 MeshPart per ikan!
+		local buckets = {}
+		local bucketOrder = {}
 		for _, row in data.inst do
-			local g = grup[row[2]]
-			if not g then
-				g = {}
-				grup[row[2]] = g
+			local mat = data.mats[row[2]]
+			local neon = mat.neon == true
+			local trQ = math.round((mat.tr or 0) * 100)
+			local key = (if neon then "N" else "P") .. "_" .. tostring(trQ)
+			local b = buckets[key]
+			if not b then
+				b = {
+					name = if neon then "MatNeon" elseif trQ > 0 then ("MatGlass_" .. trQ) else "MatBody",
+					mat = { c = { 255, 255, 255 }, neon = neon, tr = trQ / 100 },
+					rows = {},
+				}
+				buckets[key] = b
+				table.insert(bucketOrder, b)
 			end
-			table.insert(g, row)
+			table.insert(b.rows, row)
 		end
-		local maxTris = data.maxTris or 9000
-		for mi = 1, #data.mats do
-			local rows = grup[mi]
-			if rows then
-				local mat = data.mats[mi]
-				local chunk, chunkTris, chunkNo = {}, 0, 0
-				local function flush()
-					if #chunk == 0 then
-						return
-					end
-					chunkNo += 1
-					local desc = buildEditablePart(data, getMesh, mat, mi, chunk, chunkNo, yieldIfSlow)
-					table.insert(descs, desc)
-					jumlah += 1
-					chunk, chunkTris = {}, 0
-				end
-				for _, row in rows do
-					local m = getMesh(row[1])
-					local tris = m.t * (if m.thin then 2 else 1)
-					if chunkTris + tris > maxTris and #chunk > 0 then
-						flush()
-					end
-					table.insert(chunk, row)
-					chunkTris += tris
-				end
-				flush()
+
+		local maxTris = math.max(data.maxTris or 9000, 15000)
+		for _, b in bucketOrder do
+			local chunk, chunkTris, chunkNo = {}, 0, 0
+			local function flush()
+				if #chunk == 0 then return end
+				chunkNo += 1
+				local desc = buildEditablePart(data, getMesh, b.mat, b.name, chunk, chunkNo, yieldIfSlow)
+				table.insert(descs, desc)
+				jumlah += 1
+				chunk, chunkTris = {}, 0
 			end
+			for _, row in b.rows do
+				local m = getMesh(row[1])
+				local tris = m.t * (if m.thin then 2 else 1)
+				if chunkTris + tris > maxTris and #chunk > 0 then
+					flush()
+				end
+				table.insert(chunk, row)
+				chunkTris += tris
+			end
+			flush()
 		end
 		if #descs == 0 then
 			error("tidak ada bagian EditableMesh yang terbentuk")
@@ -39788,7 +39811,6 @@ local function buatModel(id, data, editable)
 	return model, jumlah, descs
 end
 
--- Internal: template yang di-cache. Mode "editable": hanya Root + data EditableMesh (descs). Jangan dipakai langsung.
 function Builder.getTemplate(id)
 	local t = templates[id]
 	if t then
@@ -39819,8 +39841,13 @@ function Builder.getTemplate(id)
 			if ok then
 				model, mode, jumlah, descs = res, "editable", n, ds
 			else
-				editableFailures += 1
-				warn(string.format("[FishMeshBuilder] Fish_%s: EditableMesh gagal (%s); memakai rakitan Part.", id, tostring(res)))
+				local msg = string.lower(tostring(res))
+				if string.find(msg, "permission") or string.find(msg, "security") or string.find(msg, "not enabled") or string.find(msg, "memory") then
+					editableBlocked = true
+					reportSecurityBlock(res)
+				else
+					warn(string.format("[FishMeshBuilder] Fish_%s: EditableMesh gagal (%s); memakai rakitan cadangan.", id, tostring(res)))
+				end
 			end
 		end
 		if not model then
@@ -39831,7 +39858,7 @@ function Builder.getTemplate(id)
 		hasil = model
 		if Builder.Config.Log then
 			print(string.format("[FishMeshBuilder] Fish_%s siap: %s, %d bagian (%s).", id,
-				if mode == "editable" then "mesh asli GLB (EditableMesh)" else "rakitan Part", jumlah,
+				if mode == "editable" then "mesh asli GLB (EditableMesh)" else "rakitan cadangan", jumlah,
 				if RunService:IsServer() then "server" else "klien"))
 		end
 	end)
@@ -39845,8 +39872,6 @@ function Builder.getTemplate(id)
 	return hasil, templates[id].mode
 end
 
--- Model baru siap pakai (milik pemanggil) atau (nil, alasan). Kedua nilai balik: Model, mode ("editable" | "part").
--- Bisa yield (membuat MeshPart butuh waktu), jadi panggil dari thread biasa.
 function Builder.create(id)
 	local template, mode = Builder.getTemplate(id)
 	if not template then
@@ -39854,7 +39879,7 @@ function Builder.create(id)
 	end
 	local t = templates[id]
 	local copy = template:Clone()
-	if t.descs and #t.descs > 0 then
+	if t.descs and #t.descs > 0 and not editableBlocked then
 		local built = {}
 		local failedErr = nil
 		for _, desc in t.descs do
@@ -39874,8 +39899,13 @@ function Builder.create(id)
 		for _, part in built do
 			pcall(function() part:Destroy() end)
 		end
-		editableFailures += 1
-		warn(string.format("[FishMeshBuilder] Fish_%s: CreateMeshPartAsync gagal (%s); fallback ke rakitan Part.", id, tostring(failedErr)))
+		local msg = string.lower(tostring(failedErr))
+		if string.find(msg, "permission") or string.find(msg, "security") or string.find(msg, "not enabled") or string.find(msg, "allow") or string.find(msg, "capability") then
+			editableBlocked = true
+			reportSecurityBlock(failedErr)
+		else
+			warn(string.format("[FishMeshBuilder] Fish_%s: CreateMeshPartAsync gagal (%s); fallback ke rakitan cadangan.", id, tostring(failedErr)))
+		end
 		local data = muatData(id)
 		if data then
 			buildApprox(copy, data)
@@ -39897,7 +39927,7 @@ return Builder
 ]]></ProtectedString>
       </Properties>
     </Item>
-    <Item class="ModuleScript" referent="RBXMR_2410">
+    <Item class="ModuleScript" referent="RBXMR_FIX_2">
       <Properties>
         <string name="Name">MonsterModels</string>
         <ProtectedString name="Source"><![CDATA[-- MonsterModels: jembatan model ikan tier Monsters untuk map, toko, tas pemain, dan spawn by name.
@@ -40196,14 +40226,49 @@ return M
 ]]></ProtectedString>
       </Properties>
     </Item>
+    <Item class="ModuleScript" referent="RBXMR_FIX_3">
+      <Properties>
+        <string name="Name">LXFishSize</string>
+        <ProtectedString name="Source"><![CDATA[-- Panjang realistis perkiraan tiap spesies, cm; 1 stud = 28 cm.
+local Size = {}
+local lengths = {
+	Sardine = {15, 30}, Perch = {18, 45}, Clownfish = {8, 15},
+	Lionfish = {20, 38}, Swordfish = {150, 300}, GoldenArowana = {45, 90},
+	-- Monsters: diskalakan akurat mengikuti rentang berat (lb) tiap spesies.
+	ReefClownfin = {38, 72},       -- 0.4 - 2.2 lb   (~1.4 - 2.6 studs)
+	EmeraldBass = {55, 105},       -- 1.2 - 6.5 lb   (~2.0 - 3.8 studs)
+	RoyalLanternKoi = {68, 125},   -- 2.0 - 9.8 lb   (~2.4 - 4.5 studs)
+	ArmoredPuffer = {65, 118},     -- 3.1 - 11.4 lb  (~2.3 - 4.2 studs)
+	CrystalPrismTrout = {88, 155}, -- 5.5 - 19 lb    (~3.1 - 5.5 studs)
+	MagmaSawshark = {185, 310},    -- 28 - 95 lb     (~6.6 - 11.1 studs)
+	DeepSeaAnglerfish = {200, 330},-- 45 - 140 lb    (~7.1 - 11.8 studs)
+	VoidLeviathan = {310, 480},    -- 100 - 280 lb   (~11.1 - 17.1 studs)
+}
+function Size.centimeters(name, weight, minWeight, maxWeight)
+	local range = lengths[name]
+	if not range then return nil end
+	local lo, hi = math.max(0.001, minWeight), math.max(0.001, maxWeight)
+	local w = math.clamp(weight, lo, hi)
+	local a, b = lo ^ (1 / 3), hi ^ (1 / 3)
+	local fraction = if b > a then (w ^ (1 / 3) - a) / (b - a) else 0.5
+	return range[1] + (range[2] - range[1]) * fraction
+end
+function Size.studs(name, weight, minWeight, maxWeight)
+	local cm = Size.centimeters(name, weight, minWeight, maxWeight)
+	return if cm then cm / 28 else nil
+end
+return Size
+]]></ProtectedString>
+      </Properties>
+    </Item>
   </Item>
-  <Item class="Folder" referent="RBXMR_2411">
+  <Item class="Folder" referent="RBXMR_FIX_10">
     <Properties><string name="Name">Put_In_StarterPlayerScripts</string></Properties>
-    <Item class="LocalScript" referent="RBXMR_2412">
+    <Item class="LocalScript" referent="RBXMR_FIX_11">
       <Properties>
         <string name="Name">LocalScript_fishMeshUpgrade</string>
         <ProtectedString name="Source"><![CDATA[-- Ikan Monsters dari server berupa rakitan Part (replikasi aman) atau model FishAssets di map.
--- Di sini tiap klien membuat mesh asli GLB (FishMeshBuilder, EditableMesh) lalu menempelkannya di ikan itu
+-- Di sini tiap klien membuat mesh asli GLB (FishMeshBuilder, EditableMesh) lalu menempelkannya di Root
 -- dan membuang rakitan Part sementara (hanya lokal).
 local CollectionService = game:GetService("CollectionService")
 local RS = game:GetService("ReplicatedStorage")
@@ -40315,13 +40380,13 @@ local function upgrade(model: Model)
 		end
 		detail:Destroy()
 
-		-- Buang rakitan Part sementara di sisi klien setelah MeshPart GLB siap.
 		for _, d in model:GetChildren() do
 			if d:IsA("BasePart") and d ~= root then
 				d:Destroy()
 			end
 		end
 		folder.Parent = model
+		model:SetAttribute("_MeshUpgraded", true)
 		sudah[model] = true
 	end)
 	sedang[model] = nil
@@ -40349,7 +40414,6 @@ for _, m in CollectionService:GetTagged(TAG) do
 end
 CollectionService:GetInstanceAddedSignal(TAG):Connect(pantau)
 
--- Otomatis deteksi model Fish_* yang ditaruh langsung di Workspace/Map (mis. drag dari FishAssets)
 for _, desc in workspace:GetDescendants() do
 	if desc:IsA("Model") and inferFishId(desc) then
 		pantau(desc)
@@ -40363,10 +40427,1145 @@ end)
 ]]></ProtectedString>
       </Properties>
     </Item>
+    <Item class="LocalScript" referent="RBXMR_FIX_12">
+      <Properties>
+        <string name="Name">LocalScript_animasiIkan</string>
+        <ProtectedString name="Source"><![CDATA[-- Animasi memegang ikan untuk R15 dan R6 + orientasi horizontal akurat & goyangan hidup.
+-- Ikan kecil (<2.8 stud): satu tangan kanan. Sedang (2.8-6 stud): dua tangan di depan. Besar (>=6 stud): dua tangan di atas kepala.
+if _G.__LXAnimasiIkanLoaded then
+	return
+end
+_G.__LXAnimasiIkanLoaded = true
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local JOINT_NAMES = {
+	"Waist",
+	"RightShoulder", "RightElbow", "LeftShoulder", "LeftElbow",
+	"Right Shoulder", "Left Shoulder",
+}
+
+type State = {
+	motors: { [string]: any },
+	written: { [any]: CFrame },
+	weight: number,
+	mode: string,
+	isR6: boolean,
+}
+
+local states: { [Model]: State } = {}
+
+local function getFishMode(character: Model): string
+	for _, child in character:GetChildren() do
+		if child:IsA("Tool") and child:GetAttribute("IkanId") ~= nil then
+			local kat = child:GetAttribute("UkuranKategori")
+			if kat == "Besar" or kat == "Sedang" or kat == "Kecil" then
+				return kat
+			end
+			if child:GetAttribute("PeganganDuaTangan") == true then
+				return "Besar"
+			end
+			return "Kecil"
+		end
+	end
+	return "none"
+end
+
+local function equippedFish(character: Model): Tool?
+	for _, child in character:GetChildren() do
+		if child:IsA("Tool") and child:GetAttribute("IkanId") ~= nil then
+			return child
+		end
+	end
+	return nil
+end
+
+local fishInfo: { [Tool]: any } = {}
+
+local function measureFish(tool: Tool)
+	local model: Model? = nil
+	for _, c in tool:GetChildren() do
+		if c:IsA("Model") then model = c; break end
+	end
+	local handle = tool:FindFirstChild("Handle")
+	if not (model and handle) then return nil end
+
+	local upgradedNow = model:GetAttribute("_MeshUpgraded") == true or model:FindFirstChild("DetailGLB") ~= nil
+	local cached = fishInfo[tool]
+	if cached and cached.upgraded == upgradedNow and cached.motor and cached.motor.Parent then
+		return cached
+	end
+
+	local root = model.PrimaryPart
+	if not root or not root:IsA("BasePart") then
+		root = model:FindFirstChildWhichIsA("BasePart", true)
+	end
+	local motor = handle:FindFirstChild("FishHold")
+	if not (root and motor and motor:IsA("Motor6D")) then return nil end
+
+	local pivot = root.CFrame
+	local inv = pivot:Inverse()
+	local lo = Vector3.new(math.huge, math.huge, math.huge)
+	local hi = -lo
+	local ada = false
+	for _, d in model:GetDescendants() do
+		if d:IsA("BasePart") and d ~= root then
+			ada = true
+			local h = d.Size / 2
+			for _, sx in { -1, 1 } do
+				for _, sy in { -1, 1 } do
+					for _, sz in { -1, 1 } do
+						local pt = inv:PointToWorldSpace((d.CFrame * CFrame.new(h.X * sx, h.Y * sy, h.Z * sz)).Position)
+						lo = Vector3.new(math.min(lo.X, pt.X), math.min(lo.Y, pt.Y), math.min(lo.Z, pt.Z))
+						hi = Vector3.new(math.max(hi.X, pt.X), math.max(hi.Y, pt.Y), math.max(hi.Z, pt.Z))
+					end
+				end
+			end
+		end
+	end
+	if not ada then
+		local h = root.Size / 2
+		lo, hi = -h, h
+	end
+	local ext = hi - lo
+	local center = (lo + hi) / 2
+
+	-- Tentukan sumbu panjang & atas yang pasti tegak (punggung selalu +Y, bukan miring menyamping):
+	-- Monster GLB selalu memanjang di +X (kepala) dan punggung +Y.
+	local isMonster = tool:GetAttribute("IsMonsterFish") == true or string.sub(model.Name, 1, 5) == "Fish_"
+	local lengthAxis, upAxis, panjang, tinggi
+	if isMonster then
+		lengthAxis = Vector3.new(1, 0, 0)
+		upAxis = Vector3.new(0, 1, 0)
+		panjang, tinggi = ext.X, ext.Y
+	else
+		upAxis = Vector3.new(0, 1, 0)
+		if ext.X >= ext.Z then
+			lengthAxis = Vector3.new(1, 0, 0)
+			panjang = ext.X
+		else
+			lengthAxis = Vector3.new(0, 0, -1)
+			panjang = ext.Z
+		end
+		tinggi = ext.Y
+	end
+
+	local info = {
+		model = model, root = root, handle = handle, motor = motor,
+		upgraded = upgradedNow,
+		panjang = panjang, tinggi = tinggi,
+		lengthAxis = lengthAxis, upAxis = upAxis,
+		centerOffset = center,
+	}
+	fishInfo[tool] = info
+	tool.AncestryChanged:Connect(function(_, parent)
+		if not parent then fishInfo[tool] = nil end
+	end)
+	return info
+end
+
+local function orientFish(character: Model, st: State, t: number)
+	local tool = equippedFish(character)
+	if not tool then return end
+	local info = measureFish(tool)
+	if not info then return end
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if not root then return end
+
+	local rv = root.CFrame.RightVector
+	local right = Vector3.new(rv.X, 0, rv.Z)
+	if right.Magnitude < 1e-3 then right = Vector3.new(1, 0, 0) end
+	right = right.Unit
+	local up = Vector3.new(0, 1, 0)
+	local back = right:Cross(up)
+	local forward = -back
+
+	local function grip(handName: string, armName: string): Vector3?
+		local h = character:FindFirstChild(handName)
+		if h and h:IsA("BasePart") then return h.Position end
+		local a = character:FindFirstChild(armName)
+		if a and a:IsA("BasePart") then return (a.CFrame * CFrame.new(0, -1, 0)).Position end
+		return nil
+	end
+	local rGrip = grip("RightHand", "Right Arm")
+	local lGrip = grip("LeftHand", "Left Arm")
+
+	local center: Vector3
+	if st.mode == "Kecil" then
+		if not rGrip then return end
+		center = rGrip + up * (info.tinggi * 0.42 + 0.08) + forward * 0.16 + right * (info.panjang * 0.12)
+	elseif st.mode == "Sedang" then
+		if rGrip and lGrip then
+			center = (rGrip + lGrip) / 2 + up * (info.tinggi * 0.45 + 0.1) + forward * 0.32
+		elseif rGrip then
+			center = rGrip + up * (info.tinggi * 0.45 + 0.1) + forward * 0.32
+		else
+			return
+		end
+	else
+		if rGrip and lGrip then
+			center = (rGrip + lGrip) / 2 + up * (info.tinggi * 0.48 + 0.12) + forward * 0.25
+		elseif rGrip then
+			center = rGrip + up * (info.tinggi * 0.48 + 0.12) + forward * 0.25
+		else
+			return
+		end
+	end
+
+	local L, U = info.lengthAxis, info.upAxis
+	local T = L:Cross(U)
+	local function img(v: Vector3): Vector3
+		return right * v:Dot(L) + up * v:Dot(U) + back * v:Dot(T)
+	end
+	local rot = CFrame.fromMatrix(Vector3.zero,
+		img(Vector3.new(1, 0, 0)), img(Vector3.new(0, 1, 0)), img(Vector3.new(0, 0, 1)))
+	local rootPos = center - rot:VectorToWorldSpace(info.centerOffset)
+	local desiredRoot = CFrame.new(rootPos) * rot
+	info.motor.C0 = info.handle.CFrame:ToObjectSpace(desiredRoot)
+
+	-- Gerakan hidup lembut: ikan menggelepar/bergoyang ringan di tangan saat dipegang
+	local wiggleYaw = math.sin(t * 4.2) * math.rad(if st.mode == "Besar" then 3.5 else 6.0)
+	local wiggleRoll = math.sin(t * 2.9) * math.rad(2.2)
+	info.motor.Transform = CFrame.Angles(wiggleRoll, wiggleYaw, 0)
+end
+
+local function trackCharacter(character: Model)
+	if states[character] then return end
+	local motors: { [string]: any } = {}
+	for _, d in character:GetDescendants() do
+		if table.find(JOINT_NAMES, d.Name) and (d:IsA("Motor6D") or d:IsA("AnimationConstraint")) then
+			motors[d.Name] = d
+		end
+	end
+	local hum = character:FindFirstChildOfClass("Humanoid")
+	local isR6 = (hum and hum.RigType == Enum.HumanoidRigType.R6)
+		or (character:FindFirstChild("Torso") ~= nil and character:FindFirstChild("UpperTorso") == nil)
+
+	local st: State = {
+		motors = motors, written = {}, weight = 0,
+		mode = getFishMode(character), isR6 = isR6,
+	}
+	states[character] = st
+
+	local function refreshMode()
+		if states[character] then states[character].mode = getFishMode(character) end
+	end
+	character.ChildAdded:Connect(function(c) if c:IsA("Tool") then refreshMode() end end)
+	character.ChildRemoved:Connect(function(c) if c:IsA("Tool") then refreshMode() end end)
+	character.DescendantAdded:Connect(function(d)
+		if table.find(JOINT_NAMES, d.Name) and (d:IsA("Motor6D") or d:IsA("AnimationConstraint")) then
+			st.motors[d.Name] = d
+		end
+	end)
+	character.AncestryChanged:Connect(function(_, parent)
+		if not parent then states[character] = nil end
+	end)
+end
+
+local function watchPlayer(p: Player)
+	p.CharacterAdded:Connect(trackCharacter)
+	if p.Character then trackCharacter(p.Character) end
+end
+
+Players.PlayerAdded:Connect(watchPlayer)
+for _, p in Players:GetPlayers() do watchPlayer(p) end
+
+local function applyPose(st: State, targets: { [string]: CFrame }, alpha: number)
+	local touched: { [any]: boolean } = {}
+	for jointName, targetCf in targets do
+		local motor = st.motors[jointName]
+		if motor and motor.Parent then
+			touched[motor] = true
+			local base = motor.Transform
+			if st.written[motor] == base then base = CFrame.identity end
+			local result = base:Lerp(targetCf, alpha)
+			motor.Transform = result
+			st.written[motor] = result
+		end
+	end
+	for motor, last in st.written do
+		if not touched[motor] then
+			st.written[motor] = nil
+			if motor.Transform == last then motor.Transform = CFrame.identity end
+		end
+	end
+end
+
+RunService.PreSimulation:Connect(function(dt: number)
+	local t = os.clock()
+	for character, st in states do
+		if not character.Parent then states[character] = nil; continue end
+		local targetWeight = if st.mode ~= "none" then 1 else 0
+		local step = dt / 0.2
+		if st.weight < targetWeight then
+			st.weight = math.min(st.weight + step, targetWeight)
+		elseif st.weight > targetWeight then
+			st.weight = math.max(st.weight - step, targetWeight)
+		end
+		if st.weight <= 0.001 then
+			for motor, last in st.written do
+				st.written[motor] = nil
+				if motor.Transform == last then motor.Transform = CFrame.identity end
+			end
+			continue
+		end
+		local k = st.weight * st.weight * (3 - 2 * st.weight)
+		local targets: { [string]: CFrame } = {}
+		if st.mode == "Besar" then
+			local sway = math.sin(t * 2.2) * math.rad(3.0)
+			local tilt = math.cos(t * 1.4) * math.rad(1.8)
+			if st.isR6 then
+				targets["Right Shoulder"] = CFrame.Angles(math.rad(-18), tilt, math.rad(164) + sway)
+				targets["Left Shoulder"] = CFrame.Angles(math.rad(-18), -tilt, math.rad(-164) - sway)
+			else
+				targets["Waist"] = CFrame.Angles(math.rad(-6) + sway * 0.4, 0, tilt * 0.5)
+				targets["RightShoulder"] = CFrame.Angles(math.rad(164) + sway, 0, math.rad(-18) + tilt)
+				targets["RightElbow"] = CFrame.Angles(math.rad(20), 0, math.rad(-8))
+				targets["LeftShoulder"] = CFrame.Angles(math.rad(164) + sway, 0, math.rad(18) + tilt)
+				targets["LeftElbow"] = CFrame.Angles(math.rad(20), 0, math.rad(8))
+			end
+		elseif st.mode == "Sedang" then
+			local bob = math.sin(t * 2.8) * math.rad(2.5)
+			if st.isR6 then
+				targets["Right Shoulder"] = CFrame.Angles(math.rad(-12), math.rad(10), math.rad(72) + bob)
+				targets["Left Shoulder"] = CFrame.Angles(math.rad(-12), math.rad(-10), math.rad(-72) - bob)
+			else
+				targets["RightShoulder"] = CFrame.Angles(math.rad(68) + bob, 0, math.rad(-12))
+				targets["RightElbow"] = CFrame.Angles(math.rad(32), 0, math.rad(12))
+				targets["LeftShoulder"] = CFrame.Angles(math.rad(68) + bob, 0, math.rad(12))
+				targets["LeftElbow"] = CFrame.Angles(math.rad(32), 0, math.rad(-12))
+			end
+		else
+			local bob = math.sin(t * 3.2) * math.rad(3.0)
+			if st.isR6 then
+				targets["Right Shoulder"] = CFrame.Angles(0, 0, math.rad(56) + bob)
+			else
+				targets["RightShoulder"] = CFrame.Angles(math.rad(54) + bob, 0, math.rad(-4))
+				targets["RightElbow"] = CFrame.Angles(math.rad(28), 0, 0)
+			end
+		end
+		applyPose(st, targets, k)
+		orientFish(character, st, t)
+	end
+end)
+]]></ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="LocalScript" referent="RBXMR_FIX_13">
+      <Properties>
+        <string name="Name">LocalScript_animasiPancing</string>
+        <ProtectedString name="Source"><![CDATA[-- Animasi memancing & tarikan ikan:
+-- 1) Bayangan ikan berenang mengelilingi pelampung saat menunggu umpan (wait) dan menyambar saat (bite).
+-- 2) Ikan yang sedang dipancing (LX_FishView) menggelepar hidup di air dan melompat melengkung indah saat (land),
+--    bukan menukik vertikal kaku.
+-- 3) Efek cipratan air ringan saat ikan menyambar & tertangkap.
+local CollectionService = game:GetService("CollectionService")
+local Debris = game:GetService("Debris")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local player = Players.LocalPlayer
+
+-- ===== 1. Efek cipratan air =====
+local function spawnSplash(pos: Vector3, scale: number, tint: Color3?)
+	local att = Instance.new("Attachment")
+	att.WorldPosition = pos
+	att.Parent = workspace.Terrain
+
+	local p = Instance.new("ParticleEmitter")
+	p.Color = ColorSequence.new(tint or Color3.fromRGB(215, 242, 255))
+	p.LightEmission = 0.2
+	p.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.35 * scale),
+		NumberSequenceKeypoint.new(1, 0.05),
+	})
+	p.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.15),
+		NumberSequenceKeypoint.new(1, 1),
+	})
+	p.Lifetime = NumberRange.new(0.4, 0.75)
+	p.Speed = NumberRange.new(8 * scale, 16 * scale)
+	p.SpreadAngle = Vector2.new(45, 45)
+	p.Acceleration = Vector3.new(0, -36, 0)
+	p.EmissionDirection = Enum.NormalId.Top
+	p.Enabled = false
+	p.Parent = att
+	p:Emit(math.clamp(math.floor(14 * scale), 8, 28))
+	Debris:AddItem(att, 1.2)
+end
+
+-- ===== 2. Bayangan ikan berenang di sekitar pelampung saat wait -> bite =====
+local shadowModel: Model? = nil
+local shadowConn: RBXScriptConnection? = nil
+
+local function destroyShadow()
+	if shadowConn then
+		shadowConn:Disconnect()
+		shadowConn = nil
+	end
+	if shadowModel then
+		shadowModel:Destroy()
+		shadowModel = nil
+	end
+end
+
+local function makeShadowModel(): Model
+	local m = Instance.new("Model")
+	m.Name = "AnimasiBayanganIkan"
+	local col = Color3.fromRGB(10, 26, 38)
+
+	local body = Instance.new("Part")
+	body.Name = "Root"
+	body.Size = Vector3.new(0.65, 0.45, 2.2)
+	body.Color = col
+	body.Material = Enum.Material.SmoothPlastic
+	body.Transparency = 0.35
+	body.Anchored = true
+	body.CanCollide = false
+	body.CanQuery = false
+	body.CanTouch = false
+	body.CastShadow = false
+	local bm = Instance.new("SpecialMesh")
+	bm.MeshType = Enum.MeshType.Sphere
+	bm.Parent = body
+	body.Parent = m
+	m.PrimaryPart = body
+
+	local tail = Instance.new("Part")
+	tail.Name = "Tail"
+	tail.Size = Vector3.new(0.14, 0.65, 0.9)
+	tail.Color = col
+	tail.Material = Enum.Material.SmoothPlastic
+	tail.Transparency = 0.4
+	tail.Anchored = true
+	tail.CanCollide = false
+	tail.CanQuery = false
+	tail.CanTouch = false
+	tail.CastShadow = false
+	local tm = Instance.new("SpecialMesh")
+	tm.MeshType = Enum.MeshType.Sphere
+	tm.Parent = tail
+	tail.Parent = m
+
+	m.Parent = workspace
+	return m
+end
+
+local function startShadow(spot: Vector3)
+	destroyShadow()
+	if workspace:FindFirstChild("LX_FishShadow") then
+		return
+	end
+	local m = makeShadowModel()
+	shadowModel = m
+	local t0 = os.clock()
+	local radius = 8.0
+	local angle = math.random() * math.pi * 2
+	local side = if math.random() < 0.5 then 1 else -1
+	local striking = false
+
+	shadowConn = RunService.RenderStepped:Connect(function(dt)
+		if not m.Parent then
+			destroyShadow()
+			return
+		end
+		local elapsed = os.clock() - t0
+		local char = player.Character
+		local state = char and char:GetAttribute("LX_FishState")
+		if state == "bite" then
+			striking = true
+		elseif state ~= "wait" and state ~= "bite" then
+			destroyShadow()
+			return
+		end
+
+		if striking then
+			radius = math.max(radius - dt * 18, 0.2)
+		else
+			local targetR = 2.6 + math.sin(elapsed * 0.9) * 1.4
+			radius += (targetR - radius) * math.min(1, dt * 1.6)
+		end
+
+		local speed = if striking then 2.6 else 1.25
+		angle += side * speed * dt
+		local depth = if striking and radius < 1.2 then -0.2 else -0.85
+		local pos = spot + Vector3.new(math.cos(angle) * radius, depth, math.sin(angle) * radius)
+		local tangent = Vector3.new(-math.sin(angle) * side, 0, math.cos(angle) * side)
+		local dir = if striking then (spot - pos) else tangent
+		if dir.Magnitude < 0.05 then dir = tangent end
+
+		local sway = math.sin(elapsed * 11) * math.rad(14)
+		local bodyCf = CFrame.lookAt(pos, pos + Vector3.new(dir.X, 0, dir.Z)) * CFrame.Angles(0, sway * 0.35, 0)
+		if m.PrimaryPart then
+			m.PrimaryPart.CFrame = bodyCf
+		end
+		local tail = m:FindFirstChild("Tail")
+		if tail and tail:IsA("BasePart") then
+			tail.CFrame = bodyCf * CFrame.new(0, 0, 1.35) * CFrame.Angles(0, -sway * 1.4, 0)
+		end
+	end)
+end
+
+-- ===== 3. Memperhalus animasi ikan yang ditarik di LX_FishView (khususnya Monster) =====
+local hookedViews: { [Model]: { startAt: number, lastSplash: number } } = {}
+
+local function watchFishView(inst: Instance)
+	if not inst:IsA("Model") then return end
+	if hookedViews[inst] then return end
+	hookedViews[inst] = { startAt = os.clock(), lastSplash = 0 }
+	inst.AncestryChanged:Connect(function(_, parent)
+		if not parent then hookedViews[inst] = nil end
+	end)
+end
+
+for _, m in CollectionService:GetTagged("LX_FishView") do
+	watchFishView(m)
+end
+CollectionService:GetInstanceAddedSignal("LX_FishView"):Connect(watchFishView)
+
+RunService:BindToRenderStep("LX_MonsterFishingAnim", Enum.RenderPriority.Last.Value, function()
+	local now = os.clock()
+	local char = player.Character
+	local state = char and char:GetAttribute("LX_FishState")
+	local rootPart = char and char:FindFirstChild("HumanoidRootPart")
+	for model, info in hookedViews do
+		if not model.Parent then
+			hookedViews[model] = nil
+			continue
+		end
+		local isPlainMonster = model:GetAttribute("_FacingNegZ") == true or string.sub(model.Name, 1, 5) == "Fish_"
+		if not isPlainMonster then
+			continue
+		end
+		local pivot = model:GetPivot()
+		local toPlayer = if rootPart and rootPart:IsA("BasePart")
+			then Vector3.new(rootPart.Position.X - pivot.Position.X, 0, rootPart.Position.Z - pivot.Position.Z)
+			else Vector3.new(0, 0, -1)
+		if toPlayer.Magnitude < 0.05 then
+			toPlayer = Vector3.new(0, 0, -1)
+		else
+			toPlayer = toPlayer.Unit
+		end
+
+		local t = now - info.startAt
+		if state == "fight" then
+			local swimRoll = math.sin(t * 10) * math.rad(12)
+			local swimYaw = math.sin(t * 12) * math.rad(24)
+			local bobY = math.max(0, math.sin(t * 5.2)) * 0.45
+			local pos = pivot.Position + Vector3.new(0, bobY, 0)
+			local flat = CFrame.lookAt(pos, pos + toPlayer)
+			model:PivotTo(flat * CFrame.Angles(0, swimYaw, swimRoll))
+			if now - info.lastSplash > 0.45 then
+				info.lastSplash = now
+				spawnSplash(pivot.Position, 0.75)
+			end
+		elseif state == "land" then
+			local flop = math.sin(t * 15) * math.rad(18)
+			local flat = CFrame.lookAt(pivot.Position, pivot.Position + toPlayer + Vector3.new(0, 0.25, 0))
+			model:PivotTo(flat * CFrame.Angles(math.rad(14), flop, math.sin(t * 11) * math.rad(12)))
+		end
+	end
+end)
+
+-- ===== 4. Pantau status memancing karakter lokal =====
+local function bindCharacter(character: Model)
+	local lastState = ""
+	local function onStateChanged()
+		local st = tostring(character:GetAttribute("LX_FishState") or "")
+		if st == lastState then return end
+		lastState = st
+		local spot = character:GetAttribute("LX_FishSpot")
+		if st == "wait" and typeof(spot) == "Vector3" then
+			spawnSplash(spot, 0.85)
+			startShadow(spot)
+		elseif st == "bite" and typeof(spot) == "Vector3" then
+			spawnSplash(spot, 1.35, Color3.fromRGB(255, 245, 210))
+		elseif st == "land" then
+			destroyShadow()
+			local root = character:FindFirstChild("HumanoidRootPart")
+			if root and root:IsA("BasePart") then
+				spawnSplash(root.Position + root.CFrame.LookVector * 3 + Vector3.new(0, 1.5, 0), 1.1)
+			end
+		elseif st == "" then
+			destroyShadow()
+		end
+	end
+	character:GetAttributeChangedSignal("LX_FishState"):Connect(onStateChanged)
+	character.AncestryChanged:Connect(function(_, parent)
+		if not parent then destroyShadow() end
+	end)
+end
+
+player.CharacterAdded:Connect(bindCharacter)
+if player.Character then bindCharacter(player.Character) end
+]]></ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="LocalScript" referent="RBXMR_FIX_14">
+      <Properties>
+        <string name="Name">LocalScript_monsterModel</string>
+        <ProtectedString name="Source"><![CDATA[-- Supaya ikan Monsters punya model saat ditarik/ditampilkan: LX Fishing hanya mencari model di LX_Fishing/Fish,
+-- jadi di sini Catalog.spawn dilengkapi dengan model dari MonsterModels (FishAssets atau FishMeshBuilder GLB).
+-- Model bawaan LX_Fishing menghadap -Z, sedangkan model GLB menghadap +X, sehingga diputar +90° di sumbu Y
+-- agar saat ditarik & tampil di CatchCard menghadap depan/samping dengan benar.
+local RS = game:GetService("ReplicatedStorage")
+
+local modul = RS:WaitForChild("MonsterModels", 15)
+if not modul then
+	warn("[monsterModel] ReplicatedStorage/MonsterModels tidak ditemukan (apakah file-nya salah letak?).")
+	return
+end
+local okMM, MonsterModels = pcall(require, modul)
+if not okMM then
+	warn("[monsterModel] MonsterModels gagal dimuat: " .. tostring(MonsterModels))
+	return
+end
+local Catalog = require(RS:WaitForChild("LX_Fishing"):WaitForChild("Internal"):WaitForChild("Catalog"))
+
+local ROT_X_TO_NEGZ = CFrame.Angles(0, math.rad(90), 0)
+
+local asli = Catalog.spawn
+Catalog.spawn = function(name, mutation)
+	local model = asli(name, mutation)
+	if model then return model end
+	local monster = MonsterModels.spawn(name)
+	if monster then
+		local pivot = monster:GetPivot()
+		local targetPivot = CFrame.new(pivot.Position) * ROT_X_TO_NEGZ * pivot.Rotation
+		for _, d in monster:GetDescendants() do
+			if d:IsA("BasePart") then
+				d.CFrame = pivot * ROT_X_TO_NEGZ * pivot:ToObjectSpace(d.CFrame)
+			end
+		end
+		monster:SetAttribute("_FacingNegZ", true)
+	end
+	return monster
+end
+]]></ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="LocalScript" referent="RBXMR_FIX_15">
+      <Properties>
+        <string name="Name">LocalScript_tokoIkan</string>
+        <ProtectedString name="Source"><![CDATA[-- Toko Pancing (beli joran, jual ikan) dan tombol Auto Mancing
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local GuiService = game:GetService("GuiService")
+
+local player = Players.LocalPlayer
+local folder = RS:WaitForChild("LX_Toko")
+local aksi = folder:WaitForChild("Aksi")
+local buka = folder:WaitForChild("BukaToko")
+local kabar = folder:WaitForChild("Kabar")
+
+local MonsterModels
+do
+	local modul = RS:WaitForChild("MonsterModels", 10)
+	if modul then
+		local ok, hasil = pcall(require, modul)
+		if ok then MonsterModels = hasil end
+	end
+end
+
+local WARNA_RARITY = {
+	Common = Color3.fromRGB(200, 200, 200), Uncommon = Color3.fromRGB(110, 220, 120), Rare = Color3.fromRGB(90, 160, 255),
+	Epic = Color3.fromRGB(190, 110, 255), Legendary = Color3.fromRGB(255, 190, 60), Mythic = Color3.fromRGB(255, 90, 120),
+	Secret = Color3.fromRGB(255, 255, 255), Monsters = Color3.fromRGB(95, 0, 35),
+}
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "TokoIkan"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 12 -- di atas hotbar tas (9), di bawah menu admin/profil
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local function sudut(o, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 10)
+	c.Parent = o
+end
+local function teks(parent, t, size, pos, warna, font)
+	local l = Instance.new("TextLabel")
+	l.BackgroundTransparency = 1
+	l.Size = size
+	l.Position = pos or UDim2.new()
+	l.Font = font or Enum.Font.GothamBold
+	l.TextScaled = true
+	l.TextColor3 = warna or Color3.new(1, 1, 1)
+	l.Text = t
+	l.Parent = parent
+	return l
+end
+local function tombol(parent, t, size, pos, warna)
+	local b = Instance.new("TextButton")
+	b.Size = size
+	b.Position = pos or UDim2.new()
+	b.BackgroundColor3 = warna or Color3.fromRGB(60, 140, 90)
+	b.Font = Enum.Font.GothamBold
+	b.TextScaled = true
+	b.TextColor3 = Color3.new(1, 1, 1)
+	b.Text = t
+	b.AutoButtonColor = true
+	b.Parent = parent
+	sudut(b, 8)
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 4), UDim.new(0, 4)
+	pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 6), UDim.new(0, 6)
+	pad.Parent = b
+	return b
+end
+
+-- ===== Pesan singkat =====
+local pesan = teks(gui, "", UDim2.new(0.6, 0, 0, 34), UDim2.new(0.2, 0, 0.12, 0), Color3.fromRGB(255, 230, 150))
+pesan.TextStrokeTransparency = 0.2
+pesan.Visible = false
+local nomorPesan = 0
+local function tampilPesan(t)
+	nomorPesan += 1
+	local n = nomorPesan
+	pesan.Text = t
+	pesan.Visible = true
+	task.delay(2.5, function()
+		if n == nomorPesan then pesan.Visible = false end
+	end)
+end
+kabar.OnClientEvent:Connect(tampilPesan)
+
+-- ===== Tombol Auto Mancing =====
+local tAuto = tombol(gui, "AUTO: MATI", UDim2.fromOffset(88, 24), UDim2.new(1, -12, 1, -115), Color3.fromRGB(110, 110, 110))
+tAuto.AnchorPoint = Vector2.new(1, 1) -- rata kanan dengan tombol CAST (lihat LocalScript_ukuranTombol), tepat di atasnya
+tAuto.TextScaled = false
+tAuto.TextSize = 12
+tAuto.BackgroundTransparency = 0.15
+for _, c in tAuto:GetChildren() do
+	if c:IsA("UIPadding") then c:Destroy() end
+end
+local function segarkanAuto()
+	local on = player:GetAttribute("LX_Auto") == true
+	tAuto.Text = on and "AUTO: NYALA" or "AUTO: MATI"
+	tAuto.BackgroundColor3 = on and Color3.fromRGB(40, 170, 90) or Color3.fromRGB(110, 110, 110)
+end
+player:GetAttributeChangedSignal("LX_Auto"):Connect(segarkanAuto)
+segarkanAuto()
+tAuto.MouseButton1Click:Connect(function()
+	local on = not (player:GetAttribute("LX_Auto") == true)
+	aksi:InvokeServer("auto", on)
+	if on then
+		tampilPesan("Auto Mancing nyala: pegang joran dan berdiri di dekat air. Lebih lambat & luck turun.")
+	end
+end)
+
+-- ===== Jendela toko =====
+local jendela = Instance.new("Frame")
+local LEBAR, TINGGI = 500, 420
+jendela.Size = UDim2.new(0, LEBAR, 0, TINGGI)
+jendela.AnchorPoint = Vector2.new(0.5, 0)
+jendela.Position = UDim2.new(0.5, 0, 0, 64)
+jendela.BackgroundColor3 = Color3.fromRGB(34, 28, 24)
+jendela.Visible = false
+jendela.Parent = gui
+sudut(jendela, 14)
+local batas = Instance.new("UISizeConstraint")
+batas.MaxSize = Vector2.new(LEBAR, TINGGI)
+batas.Parent = jendela
+local skala = Instance.new("UIScale")
+skala.Parent = jendela
+local function sesuaikan()
+	-- Letakkan jendela di bawah topbar Roblox (ikon di atas layar) dan skalakan agar selalu muat di layar HP.
+	local ukuran = gui.AbsoluteSize
+	if ukuran.X < 10 then
+		local cam = workspace.CurrentCamera
+		ukuran = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	end
+	local atas = 58
+	local ok, inset = pcall(function() return GuiService.TopbarInset end)
+	if ok and inset and inset.Max.Y > 0 then atas = inset.Max.Y end
+	atas += 6
+	jendela.Position = UDim2.new(0.5, 0, 0, atas)
+	skala.Scale = math.clamp(math.min((ukuran.X - 24) / LEBAR, (ukuran.Y - atas - 8) / TINGGI), 0.4, 1)
+end
+sesuaikan()
+workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(sesuaikan)
+gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(sesuaikan)
+
+teks(jendela, "Toko Pancing · Pak Joran", UDim2.new(1, -80, 0, 28), UDim2.fromOffset(16, 8), Color3.fromRGB(255, 214, 120))
+local lKoin = teks(jendela, "", UDim2.new(0, 200, 0, 20), UDim2.new(0, 16, 0, 38), Color3.fromRGB(255, 240, 200), Enum.Font.Gotham)
+lKoin.TextXAlignment = Enum.TextXAlignment.Left
+local tTutup = tombol(jendela, "X", UDim2.fromOffset(34, 34), UDim2.new(1, -46, 0, 8), Color3.fromRGB(170, 60, 60))
+local tabJoran = tombol(jendela, "Beli Joran", UDim2.fromOffset(112, 32), UDim2.fromOffset(16, 66), Color3.fromRGB(200, 130, 50))
+local tabIkan = tombol(jendela, "Jual Ikan", UDim2.fromOffset(112, 32), UDim2.fromOffset(134, 66), Color3.fromRGB(90, 90, 90))
+local tabBuku = tombol(jendela, "📖 Buku Ikan", UDim2.fromOffset(112, 32), UDim2.fromOffset(252, 66), Color3.fromRGB(65, 105, 145))
+local tJualSemua = tombol(jendela, "Jual Semua", UDim2.fromOffset(104, 32), UDim2.new(1, -120, 0, 66), Color3.fromRGB(40, 150, 90))
+
+local daftar = Instance.new("ScrollingFrame")
+daftar.Size = UDim2.new(1, -32, 1, -112)
+daftar.Position = UDim2.fromOffset(16, 104)
+daftar.BackgroundTransparency = 1
+daftar.ScrollBarThickness = 6
+daftar.AutomaticCanvasSize = Enum.AutomaticSize.Y
+daftar.CanvasSize = UDim2.new()
+daftar.Parent = jendela
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 6)
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.Parent = daftar
+
+local tab = "joran"
+local terakhir = nil
+local TAMPIL_AWAL, TAMBAH = 40, 40
+local tampilIkan = TAMPIL_AWAL -- jumlah ikan yang digambar; sisanya lewat "Muat lebih banyak"
+
+local function baris(urut)
+	local f = Instance.new("Frame")
+	f.Size = UDim2.new(1, -8, 0, 48)
+	f.BackgroundColor3 = Color3.fromRGB(52, 44, 38)
+	f.LayoutOrder = urut
+	f.Parent = daftar
+	sudut(f, 8)
+	return f
+end
+
+local gambar
+
+-- ===== Buku Ikan: kartu dengan preview 3D =====
+local URUTAN_RARITY = { Common = 1, Uncommon = 2, Rare = 3, Epic = 4, Legendary = 5, Mythic = 6, Secret = 7, Monsters = 8 }
+-- true: ikan yang belum didapatkan tampil sebagai bayangan gelap. false: tampil berwarna penuh.
+local SILUET_BELUM = true
+
+local barBuku = Instance.new("Frame")
+barBuku.BackgroundTransparency = 1
+barBuku.Size = UDim2.new(1, -32, 0, 28)
+barBuku.Position = UDim2.fromOffset(16, 104)
+barBuku.Visible = false
+barBuku.Parent = jendela
+local lKoleksi = teks(barBuku, "", UDim2.new(0, 170, 1, 0), UDim2.new(), Color3.fromRGB(255, 220, 145))
+lKoleksi.TextXAlignment = Enum.TextXAlignment.Left
+
+local filterBuku = "semua"
+local tombolFilter = {}
+for i, f in { { "semua", "Semua" }, { "sudah", "Sudah" }, { "belum", "Belum" } } do
+	local b = tombol(barBuku, f[2], UDim2.fromOffset(84, 26), UDim2.new(1, -(3 - i) * 90, 0, 1), Color3.fromRGB(90, 90, 90))
+	b.AnchorPoint = Vector2.new(1, 0)
+	tombolFilter[f[1]] = b
+	b.MouseButton1Click:Connect(function()
+		filterBuku = f[1]
+		gambar()
+	end)
+end
+
+local daftarBuku = Instance.new("ScrollingFrame")
+daftarBuku.Size = UDim2.new(1, -32, 1, -142)
+daftarBuku.Position = UDim2.fromOffset(16, 138)
+daftarBuku.BackgroundTransparency = 1
+daftarBuku.ScrollBarThickness = 6
+daftarBuku.AutomaticCanvasSize = Enum.AutomaticSize.Y
+daftarBuku.CanvasSize = UDim2.new()
+daftarBuku.Visible = false
+daftarBuku.Parent = jendela
+local grid = Instance.new("UIGridLayout")
+grid.CellSize = UDim2.fromOffset(146, 158)
+grid.CellPadding = UDim2.fromOffset(8, 8)
+grid.SortOrder = Enum.SortOrder.LayoutOrder
+grid.Parent = daftarBuku
+
+-- Cari model ikan: LX_Fishing/Fish, lalu Sea Creatures Pack, lalu MonsterModels (GLB di FishAssets / model sederhana).
+local function cariModel(id)
+	local lx = RS:FindFirstChild("LX_Fishing")
+	local dirIkan = lx and lx:FindFirstChild("Fish")
+	local sumber = dirIkan and dirIkan:FindFirstChild(id)
+	if not sumber then
+		local pack = RS:FindFirstChild("LXSTRZG_SeaCreatures")
+		local assets = pack and pack:FindFirstChild("Assets")
+		local models = assets and assets:FindFirstChild("Models")
+		sumber = models and models:FindFirstChild(id)
+	end
+	if not sumber and MonsterModels then
+		return MonsterModels.spawn(id), true
+	end
+	return sumber, false
+end
+
+-- Pasang preview 3D ikan ke dalam "wadah". Mengembalikan false kalau modelnya tidak ada.
+local function pasangPreview(wadah, sumber, siluet, isDynamic)
+	if not sumber then return false end
+	local model
+	if isDynamic and sumber:IsA("Model") then
+		-- Model dari FishMeshBuilder (EditableMesh) tidak boleh di-:Clone() karena MeshPart-nya bisa hilang.
+		model = sumber
+	elseif sumber:IsA("Model") then
+		model = sumber:Clone()
+	else
+		model = Instance.new("Model")
+		if sumber:IsA("BasePart") then
+			sumber:Clone().Parent = model
+		else
+			for _, c in sumber:GetChildren() do c:Clone().Parent = model end
+		end
+	end
+	local adaBagian = false
+	for _, d in model:GetDescendants() do
+		if d:IsA("LuaSourceContainer") or d:IsA("Sound") or d:IsA("ParticleEmitter") or d:IsA("Beam") or d:IsA("Trail") then
+			d:Destroy()
+		elseif d:IsA("BasePart") then
+			adaBagian = true
+			d.Anchored = true
+			d.CanCollide = false
+			if siluet then
+				d.Color = Color3.fromRGB(20, 18, 22)
+				d.Material = Enum.Material.SmoothPlastic
+				d.Reflectance = 0
+				if d:IsA("MeshPart") then d.TextureID = "" end
+			end
+		elseif siluet and d:IsA("SurfaceAppearance") then
+			d:Destroy()
+		end
+	end
+	if not adaBagian then
+		model:Destroy()
+		return false
+	end
+
+	local vp = Instance.new("ViewportFrame")
+	vp.Size = UDim2.fromScale(1, 1)
+	vp.BackgroundTransparency = 1
+	vp.Ambient = siluet and Color3.fromRGB(60, 60, 64) or Color3.fromRGB(150, 150, 150)
+	vp.LightColor = Color3.fromRGB(255, 244, 230)
+	vp.LightDirection = Vector3.new(-0.6, -1, -0.8)
+	vp.Parent = wadah
+	model.Parent = vp
+
+	-- Kamera menghadap sisi samping ikan (sumbu paling tipis), sedikit miring supaya terlihat 3D.
+	local cf, ukuran = model:GetBoundingBox()
+	local sumbu = { cf.RightVector, cf.UpVector, cf.LookVector }
+	local dim = { ukuran.X, ukuran.Y, ukuran.Z }
+	local kecil = 1
+	for i = 2, 3 do
+		if dim[i] < dim[kecil] then kecil = i end
+	end
+	local naik = kecil == 2 and cf.RightVector or cf.UpVector
+	local arah = CFrame.fromAxisAngle(naik, math.rad(18)) * sumbu[kecil]
+	local lebar = 0
+	for i = 1, 3 do
+		if i ~= kecil then lebar = math.max(lebar, dim[i]) end
+	end
+	local fov = 30
+	local jarak = ((lebar / 2) / math.tan(math.rad(fov / 2)) + dim[kecil] / 2) * 1.2
+	local kamera = Instance.new("Camera")
+	kamera.FieldOfView = fov
+	kamera.CFrame = CFrame.lookAt(cf.Position + arah * math.max(jarak, 0.5), cf.Position, naik)
+	kamera.Parent = vp
+	vp.CurrentCamera = kamera
+	return true
+end
+
+local function kartuIkan(e, sudah, urut)
+	local warna = WARNA_RARITY[e.rarity] or Color3.new(1, 1, 1)
+	if e.rarity == "Monsters" then warna = Color3.fromRGB(200, 60, 110) end -- lebih terang supaya terbaca di kartu
+	local siluet = (not sudah) and SILUET_BELUM
+
+	local k = Instance.new("Frame")
+	k.BackgroundColor3 = Color3.fromRGB(52, 44, 38)
+	k.LayoutOrder = urut
+	k.Parent = daftarBuku
+	sudut(k, 10)
+	local garis = Instance.new("UIStroke")
+	garis.Color = sudah and warna or Color3.fromRGB(85, 78, 72)
+	garis.Thickness = sudah and 1.5 or 1
+	garis.Parent = k
+
+	-- [ Foto ]
+	local foto = Instance.new("Frame")
+	foto.Size = UDim2.new(1, -12, 0, 98)
+	foto.Position = UDim2.fromOffset(6, 6)
+	foto.BackgroundColor3 = siluet and Color3.fromRGB(95, 88, 82) or Color3.fromRGB(28, 36, 46)
+	foto.ClipsDescendants = true
+	foto.Parent = k
+	sudut(foto, 8)
+	local sumberPreview, isDyn = cariModel(e.id)
+	if not pasangPreview(foto, sumberPreview, siluet, isDyn) then
+		teks(foto, siluet and "?" or "🐟", UDim2.new(1, 0, 0.6, 0), UDim2.new(0, 0, 0.2, 0), Color3.fromRGB(190, 185, 180))
+	end
+	local tag = Instance.new("TextLabel")
+	tag.AutomaticSize = Enum.AutomaticSize.X
+	tag.Size = UDim2.fromOffset(0, 16)
+	tag.Position = UDim2.fromOffset(4, 4)
+	tag.BackgroundColor3 = Color3.new(0, 0, 0)
+	tag.BackgroundTransparency = 0.45
+	tag.Font = Enum.Font.GothamBold
+	tag.TextSize = 11
+	tag.TextColor3 = sudah and warna or Color3.fromRGB(170, 165, 160)
+	tag.Text = " " .. e.rarity .. " "
+	tag.ZIndex = 3
+	tag.Parent = foto
+	sudut(tag, 4)
+
+	-- nama ikan
+	local nama = teks(k, e.nama, UDim2.new(1, -10, 0, 22), UDim2.fromOffset(5, 108), sudah and warna or Color3.fromRGB(150, 143, 136))
+	if sudah and e.rarity == "Monsters" then
+		nama.Font = Enum.Font.Fantasy
+		nama.TextStrokeColor3 = Color3.fromRGB(20, 0, 24)
+		nama.TextStrokeTransparency = 0.1
+	end
+
+	-- Sudah / Belum didapatkan
+	teks(k, sudah and "Sudah didapatkan" or "Belum didapatkan", UDim2.new(1, -10, 0, 16), UDim2.fromOffset(5, 134),
+		sudah and Color3.fromRGB(100, 220, 130) or Color3.fromRGB(150, 140, 130), Enum.Font.Gotham)
+end
+local function kirim(apa, arg)
+	local ok, hasil = pcall(function() return aksi:InvokeServer(apa, arg) end)
+	if ok and hasil then
+		terakhir = hasil
+		gambar()
+	end
+end
+
+function gambar()
+	for _, c in daftar:GetChildren() do
+		if c:IsA("Frame") or c:IsA("TextLabel") or c:IsA("TextButton") then c:Destroy() end
+	end
+	for _, c in daftarBuku:GetChildren() do
+		if c:IsA("GuiObject") then c:Destroy() end
+	end
+	daftar.Visible = tab ~= "buku"
+	daftarBuku.Visible = tab == "buku"
+	barBuku.Visible = tab == "buku"
+	local d = terakhir
+	if not d then return end
+	lKoin.Text = "Koin: " .. tostring(d.koin)
+	tabJoran.BackgroundColor3 = tab == "joran" and Color3.fromRGB(200, 130, 50) or Color3.fromRGB(90, 90, 90)
+	tabIkan.BackgroundColor3 = tab == "ikan" and Color3.fromRGB(200, 130, 50) or Color3.fromRGB(90, 90, 90)
+	tabBuku.BackgroundColor3 = tab == "buku" and Color3.fromRGB(200, 130, 50) or Color3.fromRGB(65, 105, 145)
+	tJualSemua.Visible = tab == "ikan" and #d.ikan > 0
+	tJualSemua.Text = "Jual Semua (" .. d.total .. ")"
+	if tab == "joran" then
+		for i, r in d.rods do
+			local f = baris(i)
+			local n = teks(f, r.nama, UDim2.new(0.5, 0, 0, 24), UDim2.fromOffset(10, 4))
+			n.TextXAlignment = Enum.TextXAlignment.Left
+			local s = teks(f, string.format("Luck x%.1f · Umpan x%.2f · Tarik x%.2f", r.luck, r.lure, r.power), UDim2.new(0.62, 0, 0, 18), UDim2.fromOffset(10, 29), Color3.fromRGB(200, 190, 170), Enum.Font.Gotham)
+			s.TextXAlignment = Enum.TextXAlignment.Left
+			if r.punya then
+				local b = tombol(f, "Dimiliki", UDim2.fromOffset(130, 36), UDim2.new(1, -140, 0, 8), Color3.fromRGB(80, 80, 80))
+				b.AutoButtonColor = false
+			else
+				local b = tombol(f, "Beli " .. r.harga, UDim2.fromOffset(130, 36), UDim2.new(1, -140, 0, 8), d.koin >= r.harga and Color3.fromRGB(40, 150, 90) or Color3.fromRGB(120, 70, 60))
+				b.MouseButton1Click:Connect(function() kirim("beli", r.nama) end)
+			end
+		end
+	elseif tab == "ikan" then
+		if #d.ikan == 0 then
+			local l = teks(daftar, "Belum ada ikan. Pergi memancing dulu!", UDim2.new(1, -8, 0, 30), nil, Color3.fromRGB(200, 190, 170), Enum.Font.Gotham)
+			l.LayoutOrder = 1
+		end
+		for i, e in d.ikan do
+			if i > tampilIkan then break end
+			local f = baris(i)
+			local n = teks(f, e.nama, UDim2.new(0.55, 0, 0, 24), UDim2.fromOffset(10, 4), WARNA_RARITY[e.rarity])
+			n.TextXAlignment = Enum.TextXAlignment.Left
+			if e.rarity == "Monsters" then
+				n.Font = Enum.Font.Fantasy
+				n.TextColor3 = Color3.fromRGB(105, 0, 35)
+				n.TextStrokeColor3 = Color3.fromRGB(20, 0, 24)
+				n.TextStrokeTransparency = 0.08
+				local gradient = Instance.new("UIGradient")
+				gradient.Color = ColorSequence.new({
+					ColorSequenceKeypoint.new(0, Color3.fromRGB(75, 0, 20)),
+					ColorSequenceKeypoint.new(0.48, Color3.fromRGB(145, 0, 55)),
+					ColorSequenceKeypoint.new(1, Color3.fromRGB(75, 0, 120)),
+				})
+				gradient.Parent = n
+			end
+			local s = teks(f, string.format("%s · %.1f lb", e.rarity, e.berat), UDim2.new(0.55, 0, 0, 18), UDim2.fromOffset(10, 29), Color3.fromRGB(200, 190, 170), Enum.Font.Gotham)
+			s.TextXAlignment = Enum.TextXAlignment.Left
+			local b = tombol(f, "Jual " .. e.harga, UDim2.fromOffset(130, 36), UDim2.new(1, -140, 0, 8), Color3.fromRGB(40, 150, 90))
+			b.MouseButton1Click:Connect(function() kirim("jualSatu", e.id) end)
+		end
+		if #d.ikan > tampilIkan then
+			local lagi = tombol(daftar, string.format("Muat lebih banyak (%d lagi)", #d.ikan - tampilIkan), UDim2.new(1, -8, 0, 34), nil, Color3.fromRGB(90, 90, 90))
+			lagi.LayoutOrder = #d.ikan + 1
+			lagi.MouseButton1Click:Connect(function()
+				tampilIkan += TAMBAH
+				gambar()
+			end)
+		end
+	elseif tab == "buku" then
+		local katalog = table.clone(d.katalog or {})
+		table.sort(katalog, function(a, b)
+			local ra, rb = URUTAN_RARITY[a.rarity] or 0, URUTAN_RARITY[b.rarity] or 0
+			if ra ~= rb then return ra < rb end
+			return a.nama < b.nama
+		end)
+		local ditemukan = 0
+		for _, e in katalog do
+			if e.tertangkap == true then ditemukan += 1 end
+		end
+		lKoleksi.Text = string.format("Koleksi: %d / %d", ditemukan, #katalog)
+		for kunci, b in tombolFilter do
+			b.BackgroundColor3 = kunci == filterBuku and Color3.fromRGB(200, 130, 50) or Color3.fromRGB(90, 90, 90)
+		end
+		local urut = 0
+		for _, e in katalog do
+			local sudah = e.tertangkap == true
+			if (filterBuku == "sudah" and not sudah) or (filterBuku == "belum" and sudah) then continue end
+			urut += 1
+			kartuIkan(e, sudah, urut)
+		end
+	end
+end
+
+tabJoran.MouseButton1Click:Connect(function() tab = "joran"; gambar() end)
+tabIkan.MouseButton1Click:Connect(function() tab = "ikan"; tampilIkan = TAMPIL_AWAL; gambar() end)
+tabBuku.MouseButton1Click:Connect(function() tab = "buku"; gambar(); kirim("data") end)
+tJualSemua.MouseButton1Click:Connect(function() kirim("jualSemua") end)
+tTutup.MouseButton1Click:Connect(function() jendela.Visible = false end)
+
+buka.OnClientEvent:Connect(function(mode)
+	tab = mode == "buku" and "buku" or "joran"
+	tampilIkan = TAMPIL_AWAL
+	jendela.Visible = true
+	sesuaikan()
+	kirim("data")
+end)
+
+-- tutup kalau pemain menjauh dari toko
+task.spawn(function()
+	while true do
+		task.wait(0.5)
+		if jendela.Visible then
+			local toko = workspace:FindFirstChild("TokoPancing")
+			local npc = toko and toko:FindFirstChild("Pak Joran")
+			local char = player.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			if npc and root and (npc:GetPivot().Position - root.Position).Magnitude > 20 then
+				jendela.Visible = false
+			end
+		end
+	end
+end)
+]]></ProtectedString>
+      </Properties>
+    </Item>
   </Item>
-  <Item class="Folder" referent="RBXMR_2413">
+  <Item class="Folder" referent="RBXMR_FIX_20">
+    <Properties><string name="Name">Put_In_StarterCharacterScripts</string></Properties>
+    <Item class="Script" referent="RBXMR_FIX_21">
+      <Properties>
+        <string name="Name">MonsterCarryPose</string>
+        <ProtectedString name="Source"><![CDATA[-- MonsterCarryPose.server.luau
+-- Pose memegang ikan (Kecil / Sedang / Besar) & orientasi FishHold kini dikelola penuh oleh
+-- StarterPlayerScripts/LocalScript_animasiIkan.client.luau agar halus dan sinkron di R6 & R15
+-- tanpa konflik penulisan Transform dari server.
+return
+]]></ProtectedString>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="Folder" referent="RBXMR_FIX_30">
     <Properties><string name="Name">Put_In_ServerScriptService</string></Properties>
-    <Item class="Script" referent="RBXMR_2414">
+    <Item class="Script" referent="RBXMR_FIX_31">
       <Properties>
         <string name="Name">Script_mapMonsters</string>
         <ProtectedString name="Source"><![CDATA[-- Otomatis mengaktifkan mesh GLB asli untuk setiap model Fish_* yang ditaruh langsung di Workspace/Map.
@@ -40401,6 +41600,720 @@ for _, desc in workspace:GetDescendants() do
 	tagIfMonsterModel(desc)
 end
 workspace.DescendantAdded:Connect(tagIfMonsterModel)
+]]></ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="Script" referent="RBXMR_FIX_32">
+      <Properties>
+        <string name="Name">Script_lxFishing</string>
+        <ProtectedString name="Source"><![CDATA[-- Sistem pancing LX Fishing + Toko Pancing (Pak Joran) + ikan sebagai item + auto fishing
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local SSS = game:GetService("ServerScriptService")
+local DataStoreService = game:GetService("DataStoreService")
+local HttpService = game:GetService("HttpService")
+
+local LX = RS:WaitForChild("LX_Fishing")
+local Fishing = require(LX:WaitForChild("API"))
+local Settings = require(LX:WaitForChild("Settings"))
+local Catalog = require(LX:WaitForChild("Internal"):WaitForChild("Catalog"))
+local FishSize = require(RS:WaitForChild("LXFishSize"))
+
+-- Model ikan Monsters: LX Fishing hanya mencari di LX_Fishing/Fish, jadi Catalog.spawn dilengkapi
+-- dengan MonsterModels (model GLB di FishAssets, atau model sederhana kalau belum diimpor).
+local monsterModule = RS:WaitForChild("MonsterModels", 10)
+if monsterModule then
+	local okMM, MonsterModels = pcall(require, monsterModule)
+	if okMM then
+		local aslinya = Catalog.spawn
+		Catalog.spawn = function(name, mutation)
+			local model = aslinya(name, mutation)
+			if model then return model end
+			return MonsterModels.spawn(name)
+		end
+	else
+		warn("[Toko] MonsterModels gagal dimuat: " .. tostring(MonsterModels))
+	end
+else
+	warn("[Toko] ReplicatedStorage/MonsterModels tidak ditemukan; ikan Monsters tampil tanpa model.")
+end
+local Database = require(SSS:WaitForChild("DatabaseModule"))
+
+-- ===== Harga (bisa diubah) =====
+local HARGA_ROD = {
+	Driftwood = 0, Ember = 500, Frost = 1200, Bloom = 2500, Venom = 4500,
+	Gale = 7000, Storm = 11000, Midas = 18000, Comet = 27000, Abyss = 40000,
+}
+local HARGA_IKAN = { Common = 8, Uncommon = 20, Rare = 50, Epic = 120, Legendary = 350, Mythic = 900, Secret = 2500, Monsters = 6000 }
+
+-- Tier Monsters: ikan dari Fish Pack. Model 3D diambil dari ReplicatedStorage/FishAssets
+-- (lihat README_IMPORT_MONSTERS.txt untuk langkah import GLB di Roblox Studio).
+local MONSTER_FISH = {
+	{ name = "DeepSeaAnglerfish", label = "Abyssal Dread Angler", min = 45, max = 140, rarity = "Monsters", asset = "Fish_DeepSeaAnglerfish" },
+	{ name = "ReefClownfin", label = "Bloodreef Horror", min = 0.4, max = 2.2, rarity = "Monsters", asset = "Fish_ReefClownfin" },
+	{ name = "EmeraldBass", label = "Violet Maw Bass", min = 1.2, max = 6.5, rarity = "Monsters", asset = "Fish_EmeraldBass" },
+	{ name = "RoyalLanternKoi", label = "Dread Lantern Koi", min = 2, max = 9.8, rarity = "Monsters", asset = "Fish_RoyalLanternKoi" },
+	{ name = "ArmoredPuffer", label = "Abyssal Thorn Puffer", min = 3.1, max = 11.4, rarity = "Monsters", asset = "Fish_ArmoredPuffer" },
+	{ name = "CrystalPrismTrout", label = "Void Prism Predator", min = 5.5, max = 19, rarity = "Monsters", asset = "Fish_CrystalPrismTrout" },
+	{ name = "MagmaSawshark", label = "Crimson Ruin Sawshark", min = 28, max = 95, rarity = "Monsters", asset = "Fish_MagmaSawshark" },
+	{ name = "VoidLeviathan", label = "The Void Leviathan", min = 100, max = 280, rarity = "Monsters", asset = "Fish_VoidLeviathan" },
+}
+
+-- Dua kolam pancing: laut untuk ikan besar, danau untuk ikan kecil.
+-- LX Fishing memilih ikan berdasarkan atribut Pool pada part bertag LX_FishingZone.
+local function getAverageWeight(fish)
+	local minWeight = tonumber(fish.min) or 0
+	local maxWeight = tonumber(fish.max) or minWeight
+	return (minWeight + maxWeight) / 2
+end
+
+local seaPool, lakePool = {}, {}
+local function addFishToPool(fish)
+	if type(fish) ~= "table" or type(fish.name) ~= "string" then return end
+	if getAverageWeight(fish) <= 20 then
+		table.insert(lakePool, fish.name)
+	else
+		table.insert(seaPool, fish.name)
+	end
+end
+
+if type(Settings.fish) == "table" then
+	for _, fish in ipairs(Settings.fish) do addFishToPool(fish) end
+	for _, monster in ipairs(MONSTER_FISH) do
+		local found
+		for _, existing in ipairs(Settings.fish) do
+			if type(existing) == "table" and existing.name == monster.name then found = existing; break end
+		end
+		if not found then found = {}; table.insert(Settings.fish, found) end
+		found.name = monster.name
+		found.label = monster.label
+		found.rarity = "Monsters"
+		found.min = monster.min
+		found.max = monster.max
+		-- Monsters tetap langka, tetapi peluangnya tidak nol.
+		found.chance = 0.002
+		found.asset = monster.asset
+		addFishToPool(found)
+	end
+end
+
+-- FIX LUCK: Monsters harus ikut urutan rarity (setelah Secret). Sebelumnya tidak terdaftar,
+-- sehingga rank-nya 1 dan luck^(rank-1) = 1: berapa pun luck-nya, peluang Monsters tidak naik.
+if not table.find(Catalog.RARITIES, "Monsters") then
+	table.insert(Catalog.RARITIES, "Monsters")
+end
+Settings.rarity.Monsters = Settings.rarity.Monsters or { weight = 0.002, seconds = 18, power = 1.7 }
+
+-- Settings.pools dipakai langsung oleh LX_Fishing saat cast masuk zona.
+Settings.pools = Settings.pools or {}
+local function uniqueNames(names)
+	local result, seen = {}, {}
+	for _, name in ipairs(names) do if not seen[name] then seen[name] = true; table.insert(result, name) end end
+	return result
+end
+Settings.pools.Laut = uniqueNames(seaPool)
+Settings.pools.Danau = uniqueNames(lakePool)
+
+local MAKS_TAS = 150 -- lebih dari ini, ikan langsung dijual otomatis
+
+-- ===== Remote =====
+local folder = Instance.new("Folder")
+folder.Name = "LX_Toko"
+folder.Parent = RS
+local aksi = Instance.new("RemoteFunction")
+aksi.Name = "Aksi"
+aksi.Parent = folder
+local buka = Instance.new("RemoteEvent")
+buka.Name = "BukaToko"
+buka.Parent = folder
+local kabar = Instance.new("RemoteEvent")
+kabar.Name = "Kabar"
+kabar.Parent = folder
+
+-- ===== Data =====
+local store = DataStoreService:GetDataStore("LXTokoIkan_v1")
+local data: { [Player]: any } = {}
+
+local function muat(p)
+	local ok, d = pcall(function() return store:GetAsync("u" .. p.UserId) end)
+	if not ok or type(d) ~= "table" then d = {} end
+	d.rods = type(d.rods) == "table" and d.rods or {}
+	d.ikan = type(d.ikan) == "table" and d.ikan or {}
+	d.tercatat = type(d.tercatat) == "table" and d.tercatat or {}
+	d.rods.Driftwood = true
+	return d
+end
+local function simpan(p)
+	local d = data[p]
+	if d then pcall(function() store:SetAsync("u" .. p.UserId, d) end) end
+end
+
+local function koin(p)
+	local akun = Database.Get(p.UserId)
+	return akun and tonumber(akun.coins) or 0
+end
+local function ubahKoin(p, n)
+	if not Database.AddCoins(p.UserId, n) then return false end
+	if _G.DanauPushState then pcall(_G.DanauPushState, p) else Database.SyncAttributes(p) end
+	return true
+end
+
+local infoIkan = {}
+for _, f in ipairs(Settings.fish or {}) do
+	if type(f) == "table" and type(f.name) == "string" then infoIkan[f.name] = f end
+end
+for _, monster in ipairs(MONSTER_FISH) do
+	if not infoIkan[monster.name] then
+		infoIkan[monster.name] = { name = monster.name, label = monster.label, rarity = "Monsters", min = monster.min, max = monster.max }
+	end
+end
+
+local function nilaiIkan(e)
+	local f = infoIkan[e.f] or {}
+	local lo, hi = f.min or 1, f.max or (f.min or 1) * 3
+	local frac = hi > lo and math.clamp((e.w - lo) / (hi - lo), 0, 1) or 0.5
+	local n = (HARGA_IKAN[e.r] or 8) * (0.6 + 0.9 * frac)
+	if e.m then n *= 2 end
+	return math.max(1, math.floor(n))
+end
+
+-- ===== Ikan jadi item yang bisa dipegang =====
+local function buatTool(e)
+	local tool = Instance.new("Tool")
+	tool.Name = e.l
+	tool.CanBeDropped = false
+	tool.ToolTip = string.format("%s · %.1f lb · %d Koin", e.r, e.w, nilaiIkan(e))
+	tool:SetAttribute("IkanId", e.id)
+	tool:SetAttribute("Rarity", e.r)
+	tool:SetAttribute("Berat", e.w)
+	if e.r == "Monsters" then
+		tool:SetAttribute("IsMonsterFish", true)
+	end
+	local handle = Instance.new("Part")
+	handle.Name = "Handle"
+	handle.Size = Vector3.new(0.4, 0.4, 0.4)
+	handle.Transparency = 1
+	handle.CanCollide = false
+	handle.CanQuery = false
+	handle.CanTouch = false
+	handle.Massless = true
+	handle.Parent = tool
+	tool.Grip = CFrame.new(0, -0.15, 0)
+	local tinggiIkan = 0.5
+
+	local model = Catalog.spawn(e.f, e.m)
+	if model then
+		for _, d in model:GetDescendants() do
+			if d:IsA("LuaSourceContainer") then d:Destroy() end
+		end
+		for _, d in model:GetDescendants() do
+			if d:IsA("BasePart") then
+				d.Anchored = false
+				d.CanCollide = false
+				d.CanQuery = false
+				d.CanTouch = false
+				d.Massless = true
+			end
+		end
+		local f = infoIkan[e.f] or {}
+		local lo, hi = f.min or 1, f.max or 3
+		local size = model:GetExtentsSize()
+		local panjang = math.max(size.X, size.Y, size.Z)
+		local target = FishSize.studs(e.f, e.w, lo, hi)
+		-- Skalakan ukuran akurat mengikuti spesies & berat ikan (LXFishSize), tanpa paksa 14-20 stud.
+		if target and panjang > 0 then
+			model:ScaleTo(model:GetScale() * math.clamp(target, 0.45, 22) / panjang)
+		elseif e.r == "Monsters" and panjang > 0 then
+			local monsterScale = math.clamp(2.2 + ((e.w - lo) / math.max(hi - lo, 1)) * 7, 2.2, 14)
+			model:ScaleTo(model:GetScale() * monsterScale / panjang)
+		end
+		local box, scaled = model:GetBoundingBox()
+		tinggiIkan = scaled.Y
+		local length = math.max(scaled.X, scaled.Y, scaled.Z)
+		local kategori = if length >= 6.0 then "Besar" elseif length >= 2.8 then "Sedang" else "Kecil"
+		tool:SetAttribute("UkuranKategori", kategori)
+		tool:SetAttribute("PeganganDuaTangan", kategori ~= "Kecil")
+		local cm = FishSize.centimeters(e.f, e.w, lo, hi)
+		if cm then
+			tool:SetAttribute("PanjangCm", cm)
+			tool.ToolTip ..= string.format(" · %.0f cm", cm)
+		end
+
+		local fishRoot = model:FindFirstChild("Root")
+		if not (fishRoot and fishRoot:IsA("BasePart")) then
+			fishRoot = model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart", true)
+		end
+		if fishRoot and fishRoot:IsA("BasePart") then
+			model.PrimaryPart = fishRoot
+			-- Posisi awal horizontal di depan tangan; dihaluskan & dianimasikan oleh LocalScript_animasiIkan lewat Motor6D FishHold.
+			local rotDefault = if e.r == "Monsters" then CFrame.Angles(0, math.rad(90), 0) else CFrame.new()
+			local support = handle.CFrame * CFrame.new(0, scaled.Y * 0.45 + 0.12, -0.35) * rotDefault
+			model:PivotTo(support * box:ToObjectSpace(model:GetPivot()))
+			for _, d in model:GetDescendants() do
+				if d:IsA("BasePart") and d ~= fishRoot then
+					local w = Instance.new("WeldConstraint")
+					w.Part0, w.Part1 = fishRoot, d
+					w.Parent = d
+				end
+			end
+			local hold = Instance.new("Motor6D")
+			hold.Name = "FishHold"
+			hold.Part0 = handle
+			hold.Part1 = fishRoot
+			hold.C0 = handle.CFrame:ToObjectSpace(fishRoot.CFrame)
+			hold.C1 = CFrame.identity
+			hold.Parent = handle
+		end
+		model.Parent = tool
+	end
+
+	-- papan nama di atas ikan saat dipegang
+	local bb = Instance.new("BillboardGui")
+	bb.Size = UDim2.fromOffset(180, 44)
+	bb.StudsOffset = Vector3.new(0, math.clamp(tinggiIkan * 0.85 + 1.0, 1.8, 5.2), 0)
+	bb.MaxDistance = 40
+	bb.Adornee = handle
+	bb.Parent = handle
+	local t = Instance.new("TextLabel")
+	t.Size = UDim2.fromScale(1, 1)
+	t.BackgroundTransparency = 1
+	t.Font = Enum.Font.GothamBold
+	t.TextScaled = true
+	t.TextColor3 = e.r == "Monsters" and Color3.fromRGB(180, 35, 85) or Color3.new(1, 1, 1)
+	t.TextStrokeColor3 = e.r == "Monsters" and Color3.fromRGB(35, 0, 35) or Color3.new(0, 0, 0)
+	t.TextStrokeTransparency = e.r == "Monsters" and 0.05 or 0.3
+	t.Text = string.format("%s\n%.1f lb · %s", e.l, e.w, e.r)
+	t.Parent = bb
+	return tool
+end
+
+-- Tool ikan darurat kalau model ikannya gagal dibuat, supaya ikan tetap masuk tas
+local function buatToolAman(e)
+	local ok, tool = pcall(buatTool, e)
+	if ok and tool then return tool end
+	warn("[Toko] gagal membuat tool ikan " .. tostring(e.l) .. ": " .. tostring(tool))
+	local t = Instance.new("Tool")
+	t.Name = e.l
+	t.CanBeDropped = false
+	t.RequiresHandle = false
+	t.ToolTip = string.format("%s · %.1f lb · %d Koin", e.r, e.w, nilaiIkan(e))
+	t:SetAttribute("IkanId", e.id)
+	t:SetAttribute("Rarity", e.r)
+	t:SetAttribute("Berat", e.w)
+	return t
+end
+
+-- Samakan isi tas dengan data: tambahkan tool untuk ikan yang belum punya tool.
+-- Aman dipanggil berulang (tidak membuat dobel) dan memberi jeda supaya ratusan ikan tidak membuat server macet.
+local sedangSinkron: { [Player]: boolean } = {}
+local function isiTas(p)
+	if sedangSinkron[p] then return end
+	local d = data[p]
+	local bp = p:FindFirstChild("Backpack")
+	if not d or not bp then return end
+	sedangSinkron[p] = true
+	local ada = {}
+	for _, wadah in { bp, p.Character } do
+		if wadah then
+			for _, c in wadah:GetChildren() do
+				local id = c:IsA("Tool") and c:GetAttribute("IkanId")
+				if id then ada[id] = true end
+			end
+		end
+	end
+	local dibuat = 0
+	for _, e in table.clone(d.ikan) do
+		if not ada[e.id] then
+			local bpSekarang = p:FindFirstChild("Backpack")
+			if not bpSekarang or data[p] ~= d then break end
+			if not table.find(d.ikan, e) then continue end -- sudah terjual selagi menunggu
+			buatToolAman(e).Parent = bpSekarang
+			dibuat += 1
+			if dibuat % 8 == 0 then task.wait() end
+		end
+	end
+	sedangSinkron[p] = nil
+end
+
+local function hapusTool(p, id)
+	for _, wadah in { p:FindFirstChild("Backpack"), p.Character } do
+		if wadah then
+			for _, c in wadah:GetChildren() do
+				if c:IsA("Tool") and c:GetAttribute("IkanId") == id then c:Destroy() end
+			end
+		end
+	end
+end
+
+local function beriRod(p)
+	local d = data[p]
+	if not d then return end
+	for rod in d.rods do
+		if HARGA_ROD[rod] then pcall(Fishing.give, p, rod) end
+	end
+end
+
+Players.PlayerAdded:Connect(function(p)
+	data[p] = muat(p)
+	p:SetAttribute("LX_Auto", false)
+	beriRod(p)
+	p.CharacterAdded:Connect(function()
+		p:WaitForChild("Backpack", 10)
+		task.wait(0.5)
+		isiTas(p)
+	end)
+	if p.Character then task.spawn(isiTas, p) end
+end)
+for _, p in Players:GetPlayers() do
+	if not data[p] then
+		data[p] = muat(p)
+		beriRod(p)
+		task.spawn(isiTas, p)
+	end
+end
+Players.PlayerRemoving:Connect(function(p)
+	simpan(p)
+	data[p] = nil
+	sedangSinkron[p] = nil
+end)
+game:BindToClose(function()
+	for _, p in Players:GetPlayers() do simpan(p) end
+end)
+-- Jaring pengaman: ikan yang tersimpan di data tapi belum punya tool (mis. saat respawn/tas belum siap) ditambahkan lagi
+task.spawn(function()
+	while true do
+		task.wait(4)
+		for _, p in Players:GetPlayers() do
+			if data[p] and p:FindFirstChild("Backpack") then task.spawn(isiTas, p) end
+		end
+	end
+end)
+task.spawn(function()
+	while true do
+		task.wait(120)
+		for _, p in Players:GetPlayers() do simpan(p) end
+	end
+end)
+
+-- ===== Tangkapan masuk ke tas =====
+Fishing.caught:Connect(function(p, catch)
+	local d = data[p]
+	if not d then return end
+	local monsterDef
+	for _, def in ipairs(MONSTER_FISH) do
+		if def.name == catch.fish then monsterDef = def break end
+	end
+	local e = {
+		id = HttpService:GenerateGUID(false),
+		f = catch.fish, l = (monsterDef and monsterDef.label) or catch.label,
+		r = monsterDef and "Monsters" or (catch.rarity or "Common"),
+		w = tonumber(catch.weight) or 1, m = catch.mutation,
+	}
+	d.tercatat[e.f] = true
+	if #d.ikan >= MAKS_TAS then
+		local n = nilaiIkan(e)
+		ubahKoin(p, n)
+		kabar:FireClient(p, "Tas penuh! " .. e.l .. " langsung dijual +" .. n .. " Koin")
+		return
+	end
+	table.insert(d.ikan, e)
+	local bp = p:FindFirstChild("Backpack")
+	if bp then buatToolAman(e).Parent = bp end
+end)
+
+-- ===== Aksi toko =====
+local function ringkas(p)
+	local d = data[p]
+	local rods = {}
+	for name, st in Settings.rods do
+		table.insert(rods, { nama = name, urut = st.order, harga = HARGA_ROD[name] or 0, punya = d.rods[name] == true,
+			luck = st.luck, lure = st.lure, power = st.power })
+	end
+	table.sort(rods, function(a, b) return a.urut < b.urut end)
+	local ikan, total = {}, 0
+	for _, e in d.ikan do
+		local n = nilaiIkan(e)
+		total += n
+		table.insert(ikan, { id = e.id, nama = e.l, rarity = e.r, berat = e.w, harga = n })
+	end
+	local katalog, sudahAda = {}, {}
+	for _, f in ipairs(Settings.fish) do
+		if type(f) == "table" and type(f.name) == "string" and not sudahAda[f.name] then
+			sudahAda[f.name] = true
+			table.insert(katalog, { id = f.name, nama = f.label or f.name, rarity = f.rarity or "Common", tertangkap = d.tercatat[f.name] == true })
+		end
+	end
+	for _, monster in ipairs(MONSTER_FISH) do
+		local found = false
+		for _, entry in ipairs(katalog) do
+			if entry.id == monster.name then found = true break end
+		end
+		if not found then
+			table.insert(katalog, { id = monster.name, nama = monster.label, rarity = "Monsters", tertangkap = d.tercatat[monster.name] == true })
+		end
+	end
+	table.sort(katalog, function(a, b) if a.rarity == b.rarity then return a.nama < b.nama end return a.rarity < b.rarity end)
+	return { koin = koin(p), rods = rods, ikan = ikan, total = total, katalog = katalog, auto = p:GetAttribute("LX_Auto") == true }
+end
+
+local jeda: { [Player]: number } = {}
+aksi.OnServerInvoke = function(p, apa, arg)
+	local d = data[p]
+	if not d then return nil end
+	if jeda[p] and os.clock() - jeda[p] < 0.2 then return ringkas(p) end
+	jeda[p] = os.clock()
+	if apa == "beli" and type(arg) == "string" and HARGA_ROD[arg] and not d.rods[arg] then
+		local h = HARGA_ROD[arg]
+		if koin(p) >= h and ubahKoin(p, -h) then
+			d.rods[arg] = true
+			pcall(Fishing.give, p, arg)
+			kabar:FireClient(p, "Kamu membeli joran " .. arg .. "!")
+		else
+			kabar:FireClient(p, "Koin tidak cukup")
+		end
+	elseif apa == "jualSatu" and type(arg) == "string" then
+		for i, e in d.ikan do
+			if e.id == arg then
+				table.remove(d.ikan, i)
+				hapusTool(p, e.id)
+				local n = nilaiIkan(e)
+				ubahKoin(p, n)
+				kabar:FireClient(p, "Terjual " .. e.l .. " +" .. n .. " Koin")
+				break
+			end
+		end
+	elseif apa == "jualSemua" then
+		local total = 0
+		for _, e in d.ikan do
+			total += nilaiIkan(e)
+		end
+		if total > 0 then
+			for _, wadah in { p:FindFirstChild("Backpack"), p.Character } do
+				if wadah then
+					for _, c in wadah:GetChildren() do
+						if c:IsA("Tool") and c:GetAttribute("IkanId") then c:Destroy() end
+					end
+				end
+			end
+			table.clear(d.ikan)
+			ubahKoin(p, total)
+			kabar:FireClient(p, "Semua ikan terjual +" .. total .. " Koin")
+		end
+	elseif apa == "auto" then
+		p:SetAttribute("LX_Auto", arg == true)
+	end
+	return ringkas(p)
+end
+
+-- ===== Bangunan toko + penjaga (Pak Joran) =====
+local POS_TOKO = Vector3.new(-24, 0, 2) -- tepi dermaga, geser angka ini untuk memindahkan toko
+local HADAP = Vector3.new(1, 0, 0)       -- arah toko menghadap
+
+task.spawn(function()
+	task.wait(3) -- tunggu peta selesai dibangun
+	local params = RaycastParams.new()
+	params.IgnoreWater = true
+	local hit = workspace:Raycast(POS_TOKO + Vector3.new(0, 200, 0), Vector3.new(0, -400, 0), params)
+	local y = hit and hit.Position.Y or 0
+	local dasar = CFrame.lookAt(Vector3.new(POS_TOKO.X, y, POS_TOKO.Z), Vector3.new(POS_TOKO.X, y, POS_TOKO.Z) + HADAP)
+
+	local toko = Instance.new("Model")
+	toko.Name = "TokoPancing"
+	local function blok(nama, ukuran, cf, warna, bahan)
+		local b = Instance.new("Part")
+		b.Name = nama
+		b.Anchored = true
+		b.Size = ukuran
+		b.CFrame = dasar * cf
+		b.Color = warna
+		b.Material = bahan or Enum.Material.WoodPlanks
+		b.TopSurface, b.BottomSurface = Enum.SurfaceType.Smooth, Enum.SurfaceType.Smooth
+		b.Parent = toko
+		return b
+	end
+	local kayu = Color3.fromRGB(120, 82, 52)
+	local gelap = Color3.fromRGB(78, 52, 34)
+	blok("Lantai", Vector3.new(14, 0.6, 10), CFrame.new(0, 0.3, 1), gelap)
+	blok("Meja", Vector3.new(10, 3, 2), CFrame.new(0, 2.1, -2.5), kayu)
+	blok("MejaAtas", Vector3.new(10.6, 0.3, 2.6), CFrame.new(0, 3.75, -2.5), gelap)
+	for _, x in { -6.5, 6.5 } do
+		for _, z in { -4, 5.5 } do
+			blok("Tiang", Vector3.new(0.7, 10, 0.7), CFrame.new(x, 5.3, z), gelap, Enum.Material.Wood)
+		end
+	end
+	blok("Atap", Vector3.new(15.5, 0.5, 12.5), CFrame.new(0, 10.5, 0.75) * CFrame.Angles(math.rad(-8), 0, 0), Color3.fromRGB(176, 60, 48), Enum.Material.Fabric)
+	blok("Dinding", Vector3.new(13, 9.4, 0.4), CFrame.new(0, 5.3, 5.5), kayu)
+	local papan = blok("Papan", Vector3.new(9, 2, 0.3), CFrame.new(0, 12.2, -4.2), gelap)
+	local sg = Instance.new("SurfaceGui")
+	sg.Face = Enum.NormalId.Front
+	sg.PixelsPerStud = 40
+	sg.Parent = papan
+	local tl = Instance.new("TextLabel")
+	tl.Size = UDim2.fromScale(1, 1)
+	tl.BackgroundTransparency = 1
+	tl.Font = Enum.Font.FredokaOne
+	tl.TextScaled = true
+	tl.TextColor3 = Color3.fromRGB(255, 214, 120)
+	tl.Text = "TOKO PANCING"
+	tl.Parent = sg
+	-- Model joran LX lengkap: gagang, reel, ruas dan cincin, bukan Tool yang bisa diambil.
+	blok("RakJoran", Vector3.new(11, 0.2, 0.8), CFrame.new(0, 3.5, 4.8), gelap)
+	local templates = LX:WaitForChild("Rods")
+	for i, name in { "Driftwood", "Ember", "Frost", "Bloom", "Abyss" } do
+		local source = templates:FindFirstChild(name)
+		if source and source:IsA("Model") then
+			local display = source:Clone()
+			display.Name = "Pajangan_" .. name
+			display:SetAttribute("PajanganSaja", true)
+			for _, d in display:GetDescendants() do
+				if d:IsA("LuaSourceContainer") or d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
+					d:Destroy()
+				elseif d:IsA("BasePart") then
+					d.Anchored = true
+					d.CanCollide, d.CanTouch, d.CanQuery = false, false, false
+				end
+			end
+			-- Bobber (pelampung) tidak perlu di rak; ikut dihitung malah membuat ukuran/arah joran melenceng.
+			for _, c in display:GetChildren() do
+				if c.Name == "Bobber" and c:IsA("Model") then c:Destroy() end
+			end
+			local size = display:GetExtentsSize()
+			local longest = math.max(size.X, size.Y, size.Z)
+			if longest > 7.2 then display:ScaleTo(display:GetScale() * 7.2 / longest) end
+
+			-- 1) Putar joran supaya tegak: arah dari gagang (Handle) ke ruas paling ujung (Seg*) menghadap ke atas.
+			--    Model aslinya menunjuk ke depan (tidur), jadi tidak bisa memakai arah bawaan modelnya.
+			local gagang = display:FindFirstChild("Handle", true)
+			local ujung, jauh = nil, -1
+			if gagang and gagang:IsA("BasePart") then
+				for _, hanyaSeg in { true, false } do
+					for _, d in display:GetDescendants() do
+						if d:IsA("BasePart") and d ~= gagang and (not hanyaSeg or d.Name:match("^Seg%d+$")) then
+							local jarak = (d.Position - gagang.Position).Magnitude
+							if jarak > jauh then ujung, jauh = d, jarak end
+						end
+					end
+					if ujung then break end
+				end
+			end
+			if gagang and ujung and jauh > 0.01 then
+				local arah = (ujung.Position - gagang.Position).Unit
+				local atas = dasar.UpVector
+				local sumbu = arah:Cross(atas)
+				local putar
+				if sumbu.Magnitude < 1e-4 then
+					putar = if arah:Dot(atas) > 0 then CFrame.new() else CFrame.Angles(math.pi, 0, 0)
+				else
+					putar = CFrame.fromAxisAngle(sumbu.Unit, math.acos(math.clamp(arah:Dot(atas), -1, 1)))
+				end
+				local pivot = display:GetPivot()
+				display:PivotTo(CFrame.new(pivot.Position) * putar * pivot.Rotation)
+			end
+			-- 2) Miring sedikit bersandar di rak (sumbu Z toko)
+			do
+				local pivot = display:GetPivot()
+				local miring = dasar.Rotation * CFrame.Angles(0, 0, math.rad(-6)) * dasar.Rotation:Inverse()
+				display:PivotTo(CFrame.new(pivot.Position) * miring * pivot.Rotation)
+			end
+			-- 3) Letakkan: pangkal gagang menyentuh rak, tengahnya tepat di slot masing-masing
+			local lo = Vector3.new(math.huge, math.huge, math.huge)
+			local hi = -lo
+			for _, d in display:GetDescendants() do
+				if d:IsA("BasePart") then
+					local h = d.Size / 2
+					for _, sx in { -1, 1 } do
+						for _, sy in { -1, 1 } do
+							for _, sz in { -1, 1 } do
+								local pt = dasar:PointToObjectSpace((d.CFrame * CFrame.new(h.X * sx, h.Y * sy, h.Z * sz)).Position)
+								lo = Vector3.new(math.min(lo.X, pt.X), math.min(lo.Y, pt.Y), math.min(lo.Z, pt.Z))
+								hi = Vector3.new(math.max(hi.X, pt.X), math.max(hi.Y, pt.Y), math.max(hi.Z, pt.Z))
+							end
+						end
+					end
+				end
+			end
+			if lo.X < math.huge then
+				local tujuan = Vector3.new(-5.4 + i * 1.8, 3.7, 4.8)
+				local sekarang = Vector3.new((lo.X + hi.X) / 2, lo.Y, (lo.Z + hi.Z) / 2)
+				display:PivotTo(display:GetPivot() + dasar:VectorToWorldSpace(tujuan - sekarang))
+			end
+			display.Parent = toko
+		end
+	end
+	-- Buku koleksi ikan di atas meja (menggantikan blok/ember biru lama).
+	local bookCover = blok("BukuKoleksiIkan", Vector3.new(1.65, 0.22, 2.05),
+		CFrame.new(3.5, 3.98, -2.5) * CFrame.Angles(0, math.rad(-12), 0),
+		Color3.fromRGB(42, 78, 125), Enum.Material.Leather)
+	local pages = blok("HalamanBukuIkan", Vector3.new(1.48, 0.12, 1.92),
+		CFrame.new(3.5, 4.15, -2.5) * CFrame.Angles(0, math.rad(-12), 0),
+		Color3.fromRGB(238, 226, 190), Enum.Material.SmoothPlastic)
+	local bookTitle = Instance.new("SurfaceGui")
+	bookTitle.Face = Enum.NormalId.Top
+	bookTitle.PixelsPerStud = 60
+	bookTitle.Parent = pages
+	local bookText = Instance.new("TextLabel")
+	bookText.Size = UDim2.fromScale(1, 1)
+	bookText.BackgroundTransparency = 1
+	bookText.Text = "BUKU IKAN"
+	bookText.Font = Enum.Font.Fantasy
+	bookText.TextScaled = true
+	bookText.TextColor3 = Color3.fromRGB(45, 55, 75)
+	bookText.Parent = bookTitle
+	local bookPrompt = Instance.new("ProximityPrompt")
+	bookPrompt.ActionText = "Buka Koleksi"
+	bookPrompt.ObjectText = "Buku Ikan"
+	bookPrompt.KeyboardKeyCode = Enum.KeyCode.E
+	bookPrompt.HoldDuration = 0
+	bookPrompt.MaxActivationDistance = 10
+	bookPrompt.RequiresLineOfSight = false
+	bookPrompt.Parent = bookCover
+	bookPrompt.Triggered:Connect(function(p)
+		buka:FireClient(p, "buku")
+	end)
+	toko.Parent = workspace
+
+	-- penjaga toko
+	local desc = Instance.new("HumanoidDescription")
+	desc.HeadColor = Color3.fromRGB(204, 142, 105)
+	desc.LeftArmColor, desc.RightArmColor = desc.HeadColor, desc.HeadColor
+	desc.LeftLegColor, desc.RightLegColor, desc.TorsoColor = Color3.fromRGB(70, 60, 50), Color3.fromRGB(70, 60, 50), Color3.fromRGB(46, 110, 80)
+	local ok, npc = pcall(function() return Players:CreateHumanoidModelFromDescription(desc, Enum.HumanoidRigType.R15) end)
+	if not ok or not npc then
+		npc = Instance.new("Model")
+		local badan = Instance.new("Part")
+		badan.Name = "HumanoidRootPart"
+		badan.Size = Vector3.new(2, 5, 1)
+		badan.Color = Color3.fromRGB(46, 110, 80)
+		badan.Parent = npc
+		npc.PrimaryPart = badan
+		Instance.new("Humanoid").Parent = npc
+	end
+	npc.Name = "Pak Joran"
+	local root = npc:FindFirstChild("HumanoidRootPart") :: BasePart
+	for _, d in npc:GetDescendants() do
+		if d:IsA("BasePart") then d.Anchored = true end
+	end
+	local hum = npc:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.DisplayName = "Pak Joran · Penjaga Toko"
+		hum.NameDisplayDistance = 40
+	end
+	local tinggi = hum and hum.HipHeight + root.Size.Y / 2 or 2.5
+	npc:PivotTo(dasar * CFrame.new(0, 0.6 + tinggi, -0.8))
+	npc.Parent = toko
+
+	local prompt = Instance.new("ProximityPrompt")
+	prompt.ActionText = "Buka Toko"
+	prompt.ObjectText = "Pak Joran"
+	prompt.KeyboardKeyCode = Enum.KeyCode.E
+	prompt.HoldDuration = 0
+	prompt.MaxActivationDistance = 12
+	prompt.RequiresLineOfSight = false
+	prompt.Parent = root
+	prompt.Triggered:Connect(function(p)
+		buka:FireClient(p)
+	end)
+end)
 ]]></ProtectedString>
       </Properties>
     </Item>
