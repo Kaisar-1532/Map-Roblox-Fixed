@@ -1,12 +1,11 @@
--- Model ikan Monsters (dipakai server, preview Buku Ikan, dan tampilan tarik ikan).
+-- MonsterModels: jembatan model ikan tier Monsters untuk map, toko, tas pemain, dan spawn by name.
 -- Letak file: ReplicatedStorage/MonsterModels (harus di ReplicatedStorage supaya server DAN client bisa memuatnya).
--- Urutan pemilihan model (spawn):
---   1. Model GLB di ReplicatedStorage/FishAssets (nama: Fish_<NamaIkan>) KALAU mesh-nya valid (rbxassetid). Mesh
---      "rbxtemp" (hasil impor sementara, hanya hidup di editor) tidak dihitung valid.
---   2. Rekonstruksi dari geometri asli file GLB (ReplicatedStorage/FishMeshData + FishMeshBuilder): bentuk, warna,
---      gigi, sirip, umpan, dll. sama dengan GLB, tanpa perlu upload aset. Kalau EditableMesh tidak tersedia, dipakai
---      rakitan Part yang di-fit dari geometri GLB yang sama.
---   3. Ikan "bola lonjong" sederhana (cadangan terakhir kalau data GLB tidak ada).
+-- Urutan sumber model:
+--   1. Model GLB di ReplicatedStorage/FishAssets atau ServerStorage/FishAssets (nama: Fish_<NamaIkan>)
+--      kalau mesh-nya valid (rbxassetid) ATAU rakitan bertag FishMeshModel.
+--   2. Rekonstruksi dari geometri asli file GLB (ReplicatedStorage/FishMeshData + FishMeshBuilder).
+--   3. Model part sederhana sebagai cadangan terakhir.
+
 local RS = game:GetService("ReplicatedStorage")
 local CollectionService = game:GetService("CollectionService")
 local RunService = game:GetService("RunService")
@@ -25,13 +24,79 @@ local DATA = {
 	VoidLeviathan = { 6.75, 2.27, 1.89, { 44, 48, 59 }, { 10, 130, 240 } },
 }
 
-local function siapkan(model)
+local ALIASES: { [string]: string } = {
+	armoredpuffer = "ArmoredPuffer",
+	abyssalspikefiend = "ArmoredPuffer",
+	abyssalthornpuffer = "ArmoredPuffer",
+	puffer = "ArmoredPuffer",
+	crystalprismtrout = "CrystalPrismTrout",
+	shatteredvoidwyrmtrout = "CrystalPrismTrout",
+	voidprismpredator = "CrystalPrismTrout",
+	trout = "CrystalPrismTrout",
+	deepseaanglerfish = "DeepSeaAnglerfish",
+	deepseaangler = "DeepSeaAnglerfish",
+	abyssaldreadangler = "DeepSeaAnglerfish",
+	anglerfish = "DeepSeaAnglerfish",
+	emeraldbass = "EmeraldBass",
+	dreadfanghydrabass = "EmeraldBass",
+	violetmawbass = "EmeraldBass",
+	bass = "EmeraldBass",
+	magmasawshark = "MagmaSawshark",
+	crimsonruinsawshark = "MagmaSawshark",
+	sawshark = "MagmaSawshark",
+	reefclownfin = "ReefClownfin",
+	nightmarereefclownfiend = "ReefClownfin",
+	bloodreefhorror = "ReefClownfin",
+	clownfish = "ReefClownfin",
+	royallanternkoi = "RoyalLanternKoi",
+	onidragonkoi = "RoyalLanternKoi",
+	dreadlanternkoi = "RoyalLanternKoi",
+	koi = "RoyalLanternKoi",
+	voidleviathan = "VoidLeviathan",
+	thevoidleviathan = "VoidLeviathan",
+	voidleviathaneel = "VoidLeviathan",
+	eel = "VoidLeviathan",
+}
+
+local function normalizeKey(str: string): string
+	local stripped = string.gsub(str, "^[Ff]ish[_%- ]*", "")
+	return string.lower((string.gsub(stripped, "[^%w]", "")))
+end
+
+function M.resolveId(query: string): string?
+	if DATA[query] then
+		return query
+	end
+	local key = normalizeKey(query)
+	return ALIASES[key]
+end
+
+function M.listNames(): { string }
+	local names = {}
+	for id in pairs(DATA) do
+		table.insert(names, id)
+	end
+	table.sort(names)
+	return names
+end
+
+local function siapkan(model: Model)
 	for _, d in model:GetDescendants() do
 		if d:IsA("LuaSourceContainer") then
 			d:Destroy()
 		elseif d:IsA("BasePart") then
 			d.Anchored = true
 			d.CanCollide = false
+			d.CanTouch = false
+			d.CanQuery = false
+		end
+	end
+	if not model.PrimaryPart then
+		local root = model:FindFirstChild("Root")
+		if root and root:IsA("BasePart") then
+			model.PrimaryPart = root
+		else
+			model.PrimaryPart = model:FindFirstChildWhichIsA("BasePart", true)
 		end
 	end
 end
@@ -56,13 +121,15 @@ local function cariSumber(id)
 	local src = assets and (assets:FindFirstChild(nama, true) or assets:FindFirstChild(id, true))
 	if not src and RunService:IsServer() then
 		local SS = game:GetService("ServerStorage")
-		src = SS:FindFirstChild(nama, true)
+		local ssAssets = SS:FindFirstChild("FishAssets")
+		src = (ssAssets and (ssAssets:FindFirstChild(nama, true) or ssAssets:FindFirstChild(id, true)))
+			or SS:FindFirstChild(nama, true)
 	end
 	return src
 end
 
--- Model GLB hasil impor, diskalakan ke panjang yang wajar. nil kalau tidak ada atau mesh-nya belum valid.
-local function dariAssets(id)
+-- Model dari FishAssets (bisa MeshPart hasil upload valid ATAU rakitan Part GLB bertag FishMeshModel).
+local function dariAssets(id, requireUploadedMesh: boolean?)
 	local src = cariSumber(id)
 	if not src then
 		return nil
@@ -88,9 +155,9 @@ local function dariAssets(id)
 			end
 		end
 	end
-	if not adaBagian or (adaMesh and not meshOk) then
+	if not adaBagian or (adaMesh and not meshOk) or (requireUploadedMesh and not meshOk) then
 		model:Destroy()
-		return nil -- mesh belum valid (rbxtemp); dilanjutkan ke rekonstruksi dari data GLB
+		return nil -- mesh belum valid (rbxtemp); dilanjutkan ke rekonstruksi dari FishMeshBuilder
 	end
 	siapkan(model)
 	local _, ukuran = model:GetBoundingBox()
@@ -99,11 +166,17 @@ local function dariAssets(id)
 		model:ScaleTo(model:GetScale() * (DATA[id] and DATA[id][1] or 5) / panjang)
 	end
 	model.Name = "Fish_" .. id
+	local strVal = model:FindFirstChild("_FishMeshId")
+	if (not adaMesh) and (model:GetAttribute("FishMeshId") or (strVal and strVal:IsA("StringValue"))) and model:FindFirstChild("Root") then
+		model:SetAttribute("FishMeshId", id)
+		if RunService:IsServer() then
+			CollectionService:AddTag(model, "FishMeshModel")
+		end
+	end
 	return model
 end
 
--- Rekonstruksi dari geometri asli GLB (FishMeshBuilder). Template dibuat sekali lalu di-cache; di sini hanya Clone.
--- Bisa yield sekali saat pertama kali spesies dipakai (membuat MeshPart).
+-- Rekonstruksi dari geometri asli GLB (FishMeshBuilder).
 local builder
 local builderSudahDicoba = false
 local function ambilBuilder()
@@ -169,7 +242,7 @@ local function bagian(model, nama, ukuran, pos, warna, neon)
 	return p
 end
 
--- Ikan sederhana: badan lonjong, ekor, sirip punggung, pita cahaya, dua mata. Kepala di sumbu +X.
+-- Cadangan terakhir: ikan sederhana.
 local function sederhana(id)
 	local d = DATA[id]
 	if not d then return nil end
@@ -188,9 +261,33 @@ local function sederhana(id)
 	return model
 end
 
--- Mengembalikan model baru (aman diubah pemanggil), atau nil kalau id bukan ikan Monsters.
-function M.spawn(id: string): Model?
-	return dariAssets(id) or dariGLB(id) or sederhana(id)
+-- Mengembalikan model baru (aman diubah pemanggil), mendukung nama bebas / alias.
+function M.spawn(nameOrId: string): Model?
+	local id = M.resolveId(nameOrId)
+	if not id then
+		return nil
+	end
+	return dariAssets(id, true) or dariGLB(id) or dariAssets(id, false) or sederhana(id)
+end
+
+-- Taruh monster langsung ke map (Workspace / folder) cukup menggunakan nama & posisi.
+-- Contoh: MonsterModels.placeInMap("Void Leviathan", CFrame.new(0, 15, 0), workspace, 2)
+function M.placeInMap(nameOrId: string, target: (CFrame | Vector3)?, parent: Instance?, scaleMultiplier: number?): Model?
+	local model = M.spawn(nameOrId)
+	if not model then
+		warn("[MonsterModels] Ikan tidak dikenali: " .. tostring(nameOrId))
+		return nil
+	end
+	if scaleMultiplier and scaleMultiplier > 0 and scaleMultiplier ~= 1 then
+		model:ScaleTo(model:GetScale() * scaleMultiplier)
+	end
+	local cf = if typeof(target) == "CFrame"
+		then target
+		elseif typeof(target) == "Vector3" then CFrame.new(target)
+		else CFrame.new(0, 10, 0)
+	model:PivotTo(cf)
+	model.Parent = parent or workspace
+	return model
 end
 
 return M

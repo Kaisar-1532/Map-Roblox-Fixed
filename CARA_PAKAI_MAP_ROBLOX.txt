@@ -1,0 +1,27 @@
+PERBAIKAN MAP-ROBLOX — MODEL MONSTER SIAP MASUK KE MAP
+=======================================================
+
+APA YANG DIPERBAIKI DARI REPO github.com/Kaisar-1532/Map-Roblox:
+1. Bug fatal di FishMeshBuilder.luau (baris 422):
+   Sebelumnya hasil buildEditablePart(...) diset `.Parent = model` (padahal berupa tabel, bukan MeshPart!)
+   dan tidak pernah dimasukkan ke `descs`, sehingga Builder.create() mengembalikan model kosong (hanya kotak Root 0.2 stud!)
+   dan LocalScript_fishMeshUpgrade menghapus semua part sementara hingga ikan hilang!
+   -> Sekarang diperbaiki penuh dengan fallback otomatis ke part jika CreateMeshPartAsync ditolak engine.
+2. FishAssets/Fish_*.model.json sebelumnya berisi link mati `rbxtemp://rustudio/import/...`.
+   -> Semua 8 model dibangun ulang bersih (0 rbxtemp://), berpusat di (0,0,0), lengkap dengan Root & _FishMeshId,
+      dan otomatis di-upgrade ke mesh 3D GLB asli saat ditaruh di Workspace / Map!
+3. MonsterModels.luau ditambah:
+   - Pemanggilan bebas nama/alias ("Void Leviathan", "Deep Sea Anglerfish", "Fish_DeepSeaAnglerfish", dll.)
+   - MonsterModels.placeInMap(namaIkan, CFrameAtauVector3, parent?, scale?) untuk langsung taruh monster ke map!
+4. Script_lxFishing.server.luau ditambah atribut IsMonsterFish, PeganganDuaTangan, dan UkuranKategori="Besar".
+
+CARA PASANG KE PROJECT MAP-ROBLOX ANDA:
+- Opsi A (Pakai Rojo / Rustudio):
+  Ekstrak folder `src/` di dalam ZIP ini dan timpa ke folder `src/` di repo Map-Roblox Anda, lalu sync seperti biasa.
+- Opsi B (Langsung di Roblox Studio):
+  Insert file `RobloxStudio_DropIn/MapRoblox_Monsters_Bundle.rbxmx` ke Studio, lalu pindahkan isi folder:
+  - Put_In_ReplicatedStorage -> ReplicatedStorage
+  - Put_In_StarterPlayerScripts -> StarterPlayer.StarterPlayerScripts
+  - Put_In_ServerScriptService -> ServerScriptService
+  Setelah itu drag model dari ReplicatedStorage.FishAssets langsung ke Workspace, atau panggil via script:
+  `require(game.ReplicatedStorage.MonsterModels).placeInMap("Void Leviathan", CFrame.new(0, 15, 0))`

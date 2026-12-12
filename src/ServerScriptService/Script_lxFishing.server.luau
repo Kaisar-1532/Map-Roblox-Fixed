@@ -178,6 +178,11 @@ local function buatTool(e)
 	tool:SetAttribute("IkanId", e.id)
 	tool:SetAttribute("Rarity", e.r)
 	tool:SetAttribute("Berat", e.w)
+	if e.r == "Monsters" then
+		tool:SetAttribute("IsMonsterFish", true)
+		tool:SetAttribute("PeganganDuaTangan", true)
+		tool:SetAttribute("UkuranKategori", "Besar")
+	end
 	local handle = Instance.new("Part")
 	handle.Name = "Handle"
 	handle.Size = Vector3.new(0.4, 0.4, 0.4)

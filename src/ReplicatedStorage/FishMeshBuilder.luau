@@ -419,8 +419,8 @@ local function buatModel(id, data, editable)
 						return
 					end
 					chunkNo += 1
-					local part = buildEditablePart(data, getMesh, mat, mi, chunk, chunkNo, yieldIfSlow)
-					part.Parent = model
+					local desc = buildEditablePart(data, getMesh, mat, mi, chunk, chunkNo, yieldIfSlow)
+					table.insert(descs, desc)
 					jumlah += 1
 					chunk, chunkTris = {}, 0
 				end
@@ -435,6 +435,9 @@ local function buatModel(id, data, editable)
 				end
 				flush()
 			end
+		end
+		if #descs == 0 then
+			error("tidak ada bagian EditableMesh yang terbentuk")
 		end
 	else
 		jumlah = buildApprox(model, data)
@@ -508,14 +511,40 @@ function Builder.create(id)
 	end
 	local t = templates[id]
 	local copy = template:Clone()
-	if t.descs then
+	if t.descs and #t.descs > 0 then
+		local built = {}
+		local failedErr = nil
 		for _, desc in t.descs do
 			local ok, part = pcall(makePart, desc)
 			if not ok or not part then
-				copy:Destroy()
-				return nil, "CreateMeshPartAsync gagal: " .. tostring(part)
+				failedErr = tostring(part)
+				break
 			end
-			part.Parent = copy
+			table.insert(built, part)
+		end
+		if not failedErr and #built > 0 then
+			for _, part in built do
+				part.Parent = copy
+			end
+			return copy, t.mode
+		end
+		for _, part in built do
+			pcall(function() part:Destroy() end)
+		end
+		editableFailures += 1
+		warn(string.format("[FishMeshBuilder] Fish_%s: CreateMeshPartAsync gagal (%s); fallback ke rakitan Part.", id, tostring(failedErr)))
+		local data = muatData(id)
+		if data then
+			buildApprox(copy, data)
+			return copy, "part"
+		end
+		copy:Destroy()
+		return nil, "CreateMeshPartAsync gagal: " .. tostring(failedErr)
+	elseif t.mode == "editable" then
+		local data = muatData(id)
+		if data then
+			buildApprox(copy, data)
+			return copy, "part"
 		end
 	end
 	return copy, t.mode
